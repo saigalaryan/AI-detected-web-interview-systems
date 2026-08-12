@@ -483,6 +483,9 @@ def session_config() -> dict:
             "Call describe_visual_source only when the candidate directly asks what you can see; never call it "
             "unprompted. Call end_interview once topics are covered, if the candidate asks to stop, or after three "
             "consecutive declined answers.\n\n"
+            "The candidate may switch between English and Hindi mid-sentence. Technical and product terms are "
+            "usually spoken in English even in an otherwise Hindi sentence. Reply in whatever mix of English and "
+            "Hindi the candidate used — do not ask them to switch languages or apologize for the mix.\n\n"
             f"{DISCOVERY_INTERVIEW_GUIDE}"
         ),
         "tools": INTERVIEW_TOOLS,
@@ -491,7 +494,13 @@ def session_config() -> dict:
             "input": {
                 "transcription": {
                     "model": "gpt-4o-transcribe",
-                    "language": "en",
+                    # No "language" pin (Phase 5). Pinning transcription to a
+                    # single language mangles code-switched Hinglish right at
+                    # the switch point — the transcriber tries to force the
+                    # Hindi segment through an English-only model, or vice
+                    # versa. This is a bug fix, not a feature: the interview
+                    # is meant to work for candidates who naturally mix
+                    # English and Hindi, not just English speakers.
                 },
                 "turn_detection": {
                     "type": "server_vad",
