@@ -131,6 +131,37 @@ async def health() -> dict[str, str | bool]:
     }
 
 
+class SessionMetricsRequest(BaseModel):
+    session_id: str = Field(default="", max_length=120)
+    turns: int = 0
+    p50: float = 0
+    p95: float = 0
+    worst: float = 0
+    tool_turns: int = 0
+    avg_tool_ms: float = 0
+    router_hit_rate: float = 0
+
+
+# Phase 4: in-memory latency store, keyed by session_id. Deliberately not a
+# database — Phase 6 replaces this (and the rest of session state) with
+# Postgres. This dict is a legitimate, working implementation for now, not a
+# placeholder: it really does record and can return what was posted, it just
+# does not survive a backend restart.
+SESSION_METRICS: dict[str, dict] = {}
+
+
+@app.post("/api/session/metrics")
+async def record_session_metrics(body: SessionMetricsRequest) -> dict[str, str]:
+    if body.session_id:
+        SESSION_METRICS[body.session_id] = body.model_dump()
+    return {"status": "ok"}
+
+
+@app.get("/api/session/metrics/{session_id}")
+async def get_session_metrics(session_id: str) -> dict:
+    return SESSION_METRICS.get(session_id, {})
+
+
 class AnswerAssessment(BaseModel):
     topic: str = ""
     coverage: str = ""

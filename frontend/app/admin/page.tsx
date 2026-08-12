@@ -74,6 +74,22 @@ export default function AdminDashboard() {
               )}
             </div>
 
+            {session.latency && session.latency.turns > 0 && (
+              <div className="report-box">
+                <strong>Realtime latency (candidate speech end → first agent audio)</strong>
+                <div className="score-row">
+                  <span>p50: {session.latency.p50} ms</span>
+                  <span>p95: {session.latency.p95} ms</span>
+                  <span>Worst: {session.latency.worst} ms</span>
+                </div>
+                <div className="score-row">
+                  <span>Turns: {session.latency.turns}</span>
+                  <span>Tool calls: {session.latency.toolTurns} (avg {session.latency.avgToolMs} ms)</span>
+                  <span>Router fast-path hit rate: {Math.round(session.latency.routerHitRate * 100)}%</span>
+                </div>
+              </div>
+            )}
+
             {session.report && (
               <div className="report-box">
                 <strong>Interview report</strong>

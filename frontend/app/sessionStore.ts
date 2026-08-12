@@ -18,6 +18,20 @@ export type StoredReport = {
   overall_recommendation: string;
 };
 
+// Phase 4: latency instrumentation, mirrored here so the (localStorage-
+// backed, pre-Phase-6) admin dashboard can display it today. The backend's
+// POST /api/session/metrics is the eventual source of truth once Phase 6
+// replaces this file with a real API client.
+export type StoredLatencyReport = {
+  turns: number;
+  p50: number;
+  p95: number;
+  worst: number;
+  toolTurns: number;
+  avgToolMs: number;
+  routerHitRate: number;
+};
+
 export type StoredSession = {
   id: string;
   candidateName: string;
@@ -32,6 +46,7 @@ export type StoredSession = {
   completedAt?: string;
   integrityWarnings: string[];
   report?: StoredReport;
+  latency?: StoredLatencyReport;
 };
 
 const KEY = "interview_sessions_v1";

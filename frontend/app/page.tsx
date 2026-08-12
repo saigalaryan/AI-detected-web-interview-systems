@@ -65,6 +65,26 @@ type RealtimeFunctionCallItem = {
   arguments?: string;
 };
 
+// Phase 4: one entry per candidate turn, from the moment their speech ends
+// to the moment the agent's response for that turn completes.
+type TurnMetric = {
+  turnIndex: number;
+  candidateSpeechEndedAt: number;
+  firstAgentAudioAt?: number;
+  toolName?: string;
+  toolMs?: number;
+};
+
+type LatencyReport = {
+  turns: number;
+  p50: number;
+  p95: number;
+  worst: number;
+  toolTurns: number;
+  avgToolMs: number;
+  routerHitRate: number;
+};
+
 const BACKEND_URL = process.env.NEXT_PUBLIC_BACKEND_URL ?? "http://localhost:8000";
 const REQUEST_TIMEOUT_MS = 28000;
 const REALTIME_TIMEOUT_MS = 14000;
@@ -250,6 +270,10 @@ export default function InterviewRoom() {
   const assessments = useRef<RecordedAssessment[]>([]);
   const routerHits = useRef(0);
   const routerMisses = useRef(0);
+  // Phase 4: latency instrumentation. metrics holds one completed
+  // TurnMetric per candidate turn; currentTurnMetric is the one being built.
+  const metrics = useRef<TurnMetric[]>([]);
+  const currentTurnMetric = useRef<TurnMetric | null>(null);
   // Phase 3: barge-in. Tracks the conversation item id of the assistant
   // response currently producing audio, and the timestamp of its first
   // audio delta (used to estimate how much of it actually played when the
@@ -709,6 +733,42 @@ export default function InterviewRoom() {
     await startRealtimeInterview();
   };
 
+  // Phase 4: p50/p95 (not just the mean) over per-turn response latency —
+  // candidate-speech-ended to first-agent-audio. The tail is what makes a
+  // real caller give up on a slow assistant; an average hides exactly that
+  // tail. Nearest-rank percentile, which is simple and adequate at the turn
+  // counts a single interview produces (tens, not thousands).
+  const percentile = (sortedMs: number[], p: number) => {
+    if (!sortedMs.length) return 0;
+    const index = Math.min(sortedMs.length - 1, Math.max(0, Math.ceil((p / 100) * sortedMs.length) - 1));
+    return sortedMs[index];
+  };
+
+  const latencyReport = (): LatencyReport => {
+    const latenciesMs = metrics.current
+      .filter((turn) => typeof turn.firstAgentAudioAt === "number")
+      .map((turn) => (turn.firstAgentAudioAt as number) - turn.candidateSpeechEndedAt)
+      .sort((a, b) => a - b);
+    const toolTurns = metrics.current.filter((turn) => turn.toolName).length;
+    const toolMsList = metrics.current
+      .filter((turn) => typeof turn.toolMs === "number")
+      .map((turn) => turn.toolMs as number);
+    const avgToolMs = toolMsList.length
+      ? Math.round(toolMsList.reduce((sum, value) => sum + value, 0) / toolMsList.length)
+      : 0;
+    const routerTotal = routerHits.current + routerMisses.current;
+
+    return {
+      turns: metrics.current.length,
+      p50: Math.round(percentile(latenciesMs, 50)),
+      p95: Math.round(percentile(latenciesMs, 95)),
+      worst: latenciesMs.length ? Math.round(latenciesMs[latenciesMs.length - 1]) : 0,
+      toolTurns,
+      avgToolMs,
+      routerHitRate: routerTotal ? routerHits.current / routerTotal : 0,
+    };
+  };
+
   const finishInterview = async (reason = "Interview ended.") => {
     if (state === "ended" && report) return;
     closeRealtimeSession();
@@ -718,6 +778,7 @@ export default function InterviewRoom() {
     setState("ended");
     addTranscript("System", reason);
     setIsThinking(true);
+    const latency = latencyReport();
     try {
       const generated = await postJson<ReportResponse>("/api/interview/report", {
         candidate_name: candidateName,
@@ -733,12 +794,27 @@ export default function InterviewRoom() {
           completedAt: new Date().toISOString(),
           integrityWarnings,
           report: generated,
+          latency,
         });
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not generate interview report.");
     } finally {
       setIsThinking(false);
+    }
+    if (sessionId) {
+      // Best-effort: metrics are diagnostic, not part of the candidate-facing
+      // flow, so a failure here should never surface as a user-facing error.
+      postJson("/api/session/metrics", {
+        session_id: sessionId,
+        turns: latency.turns,
+        p50: latency.p50,
+        p95: latency.p95,
+        worst: latency.worst,
+        tool_turns: latency.toolTurns,
+        avg_tool_ms: latency.avgToolMs,
+        router_hit_rate: latency.routerHitRate,
+      }).catch(() => undefined);
     }
   };
 
@@ -911,6 +987,8 @@ export default function InterviewRoom() {
     assessments.current = [];
     routerHits.current = 0;
     routerMisses.current = 0;
+    metrics.current = [];
+    currentTurnMetric.current = null;
 
     try {
       const micStream = processedMicStream.current ?? camera;
@@ -1318,6 +1396,7 @@ export default function InterviewRoom() {
   };
 
   const executeTool = async (name: string, args: Record<string, unknown>, callId: string) => {
+    const toolStartedAt = performance.now();
     try {
       switch (name) {
         case "describe_visual_source": {
@@ -1364,6 +1443,11 @@ export default function InterviewRoom() {
       }
     } catch (err) {
       sendToolOutput(callId, { error: err instanceof Error ? err.message : "tool_execution_failed" });
+    } finally {
+      if (currentTurnMetric.current) {
+        currentTurnMetric.current.toolName = name;
+        currentTurnMetric.current.toolMs = Math.round(performance.now() - toolStartedAt);
+      }
     }
   };
 
@@ -1568,6 +1652,14 @@ export default function InterviewRoom() {
         // brief acknowledgement, not a real interruption. Don't cut the
         // agent off.
         cancelPendingBargeIn();
+        // Phase 4: this is the candidate finishing a real turn (not the
+        // agent's own barge-in path), so start timing the agent's response.
+        if (candidateInputOpen.current && !realtimeResponseInProgress.current) {
+          currentTurnMetric.current = {
+            turnIndex: metrics.current.length + 1,
+            candidateSpeechEndedAt: performance.now(),
+          };
+        }
         setError("");
       }
 
@@ -1580,6 +1672,9 @@ export default function InterviewRoom() {
         if (typeof event.item_id === "string" && activeAssistantItemId.current !== event.item_id) {
           activeAssistantItemId.current = event.item_id;
           activeAssistantAudioStartedAt.current = performance.now();
+          if (currentTurnMetric.current && currentTurnMetric.current.firstAgentAudioAt === undefined) {
+            currentTurnMetric.current.firstAgentAudioAt = performance.now();
+          }
         }
       }
 
@@ -1589,6 +1684,10 @@ export default function InterviewRoom() {
         activeAssistantItemId.current = null;
         activeAssistantAudioStartedAt.current = 0;
         cancelPendingBargeIn();
+        if (currentTurnMetric.current) {
+          metrics.current = [...metrics.current, currentTurnMetric.current];
+          currentTurnMetric.current = null;
+        }
       }
 
       // Function calling: response.output_item.done gives name, call_id, and
