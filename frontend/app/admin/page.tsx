@@ -2,18 +2,32 @@
 
 import { Copy, ExternalLink, RefreshCw } from "lucide-react";
 import { useEffect, useState } from "react";
-import type { StoredSession } from "../sessionStore";
-import { readSessions } from "../sessionStore";
+import type { SessionDetail } from "../sessionStore";
+import { getSessionDetail, listSessions } from "../sessionStore";
 
 export default function AdminDashboard() {
-  const [sessions, setSessions] = useState<StoredSession[]>([]);
+  const [sessions, setSessions] = useState<SessionDetail[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
 
-  const load = () => setSessions(readSessions());
+  const load = async () => {
+    setLoading(true);
+    setError("");
+    try {
+      const summaries = await listSessions();
+      const details = await Promise.all(
+        summaries.map((summary) => getSessionDetail(summary.id).catch(() => null))
+      );
+      setSessions(details.filter((detail): detail is SessionDetail => detail !== null));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not load interview sessions.");
+    } finally {
+      setLoading(false);
+    }
+  };
 
   useEffect(() => {
     load();
-    window.addEventListener("storage", load);
-    return () => window.removeEventListener("storage", load);
   }, []);
 
   return (
@@ -23,14 +37,16 @@ export default function AdminDashboard() {
           <p className="eyebrow">Sender dashboard</p>
           <h1>Interview Control Center</h1>
         </div>
-        <button onClick={load}>
+        <button onClick={load} disabled={loading}>
           <RefreshCw size={18} />
-          Refresh
+          {loading ? "Loading..." : "Refresh"}
         </button>
       </section>
 
+      {error && <div className="error">{error}</div>}
+
       <section className="admin-grid">
-        {sessions.length === 0 && (
+        {!loading && sessions.length === 0 && !error && (
           <div className="empty-state">
             <h2>No interviews created yet</h2>
             <p>Create a link from the sender setup page first.</p>
@@ -43,19 +59,23 @@ export default function AdminDashboard() {
             <div className="admin-card-head">
               <div>
                 <h2>{session.candidateName}</h2>
-                <p>{session.role} · {session.durationMinutes} min · {session.maxQuestions ?? 8} questions</p>
+                <p>{session.role} · {session.durationMinutes} min · {session.maxQuestions} questions</p>
               </div>
               <span className={`pill pill-${session.status}`}>{session.status}</span>
             </div>
 
             <div className="admin-actions">
-              <button onClick={() => navigator.clipboard.writeText(session.link)}>
+              <button onClick={() => navigator.clipboard.writeText(session.id)}>
                 <Copy size={16} />
-                Copy
+                Copy session ID
               </button>
-              <a className="button-link" href={session.link}>
+              {/* Phase 6: the candidate link itself embeds a signed, time-
+                  limited token that is only returned once at creation time
+                  (POST /api/sessions) and is never stored server-side —
+                  there is nothing to re-open here after the fact. */}
+              <a className="button-link disabled" href="#" title="Links are shown once at creation and are not stored">
                 <ExternalLink size={16} />
-                Open
+                Link not retrievable
               </a>
             </div>
 
@@ -66,15 +86,15 @@ export default function AdminDashboard() {
             </div>
 
             <div className="admin-flags">
-              <strong>Integrity warnings</strong>
-              {session.integrityWarnings.length === 0 ? (
+              <strong>Integrity events</strong>
+              {session.integrityEvents.length === 0 ? (
                 <span>No flags recorded</span>
               ) : (
-                session.integrityWarnings.map((flag, index) => <span key={`${flag}-${index}`}>{flag}</span>)
+                session.integrityEvents.map((flag, index) => <span key={`${flag}-${index}`}>{flag}</span>)
               )}
             </div>
 
-            {session.latency && session.latency.turns > 0 && (
+            {typeof session.latency.turns === "number" && session.latency.turns > 0 && (
               <div className="report-box">
                 <strong>Realtime latency (candidate speech end → first agent audio)</strong>
                 <div className="score-row">
@@ -85,39 +105,25 @@ export default function AdminDashboard() {
                 <div className="score-row">
                   <span>Turns: {session.latency.turns}</span>
                   <span>Tool calls: {session.latency.toolTurns} (avg {session.latency.avgToolMs} ms)</span>
-                  <span>Router fast-path hit rate: {Math.round(session.latency.routerHitRate * 100)}%</span>
+                  <span>Router fast-path hit rate: {Math.round((session.latency.routerHitRate ?? 0) * 100)}%</span>
                 </div>
               </div>
             )}
 
-            {session.report && (
+            {session.assessments.length > 0 && (
               <div className="report-box">
-                <strong>Interview report</strong>
-                <p>{session.report.summary}</p>
-                <div className="score-row">
-                  <span>Communication: {session.report.communication_rating}/10</span>
-                  <span>Technical depth: {session.report.technical_depth}/10</span>
-                  <span>Integrity: {session.report.integrity_risk}</span>
+                <strong>Live assessments</strong>
+                <div className="answer-evals">
+                  {session.assessments.map((assessment, index) => (
+                    <div className="answer-eval" key={`${assessment.topic}-${index}`}>
+                      <span>
+                        <b>{assessment.topic || "Untitled topic"}</b> — {assessment.coverage}
+                        {assessment.follow_up_needed ? " (follow-up needed)" : ""}
+                      </span>
+                      {assessment.note && <span>{assessment.note}</span>}
+                    </div>
+                  ))}
                 </div>
-                <p><b>Strengths:</b> {session.report.strengths.join(", ")}</p>
-                <p><b>Weaknesses:</b> {session.report.weaknesses.join(", ")}</p>
-                <p><b>Recommendation:</b> {session.report.overall_recommendation}</p>
-                {session.report.answer_evaluations?.length > 0 && (
-                  <div className="answer-evals">
-                    <strong>Answer comparison</strong>
-                    {session.report.answer_evaluations.map((evaluation, index) => (
-                      <div className="answer-eval" key={`${evaluation.question}-${index}`}>
-                        <span>Q{index + 1}: {evaluation.question}</span>
-                        <span><b>Expected:</b> {evaluation.expected_answer}</span>
-                        <span><b>Candidate:</b> {evaluation.candidate_answer}</span>
-                        <span>
-                          Correctness {evaluation.correctness_score}/10 · Completeness {evaluation.completeness_score}/10 · Accuracy {evaluation.technical_accuracy}/10
-                        </span>
-                        <span>{evaluation.feedback}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
               </div>
             )}
           </article>

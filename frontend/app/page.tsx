@@ -18,7 +18,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { StoredReport } from "./sessionStore";
-import { updateSession } from "./sessionStore";
+import { resolveSession, updateSessionStatus } from "./sessionStore";
 import type { BrowserWindowWithAudio, SpeechRecognition, SpeechRecognitionResultEvent } from "./types";
 
 type PermissionState = "idle" | "granted" | "denied";
@@ -189,6 +189,12 @@ export default function InterviewRoom() {
   const [durationMinutes, setDurationMinutes] = useState(30);
   const [maxQuestions, setMaxQuestions] = useState(8);
   const [linkValid, setLinkValid] = useState(true);
+  // Phase 6: null while the token is still being resolved against the
+  // server, so the "invalid link" screen doesn't flash before the request
+  // returns. Holds the backend's specific detail string on failure (expired
+  // vs invalid vs already-completed all read differently).
+  const [linkChecking, setLinkChecking] = useState(true);
+  const [linkError, setLinkError] = useState("");
   const [instructionsAccepted, setInstructionsAccepted] = useState(false);
   const [permission, setPermission] = useState<PermissionState>("idle");
   const [fullscreenReady, setFullscreenReady] = useState(false);
@@ -209,6 +215,11 @@ export default function InterviewRoom() {
     },
   ]);
   const [error, setError] = useState("");
+
+  // Phase 6: the raw signed token from the URL, kept (not just the resolved
+  // session id) because /api/realtime/session and /api/sessions/{id}/status
+  // both need to re-prove identity, not just state which session this is.
+  const interviewToken = useRef("");
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -301,19 +312,36 @@ export default function InterviewRoom() {
   };
 
   useEffect(() => {
+    // Phase 6: the link now carries a signed token, not editable query
+    // params. duration_minutes/max_questions/candidate_name all come back
+    // from the server's own session row (POST /api/sessions/resolve) —
+    // editing the URL cannot change any of them, because none of them are
+    // in the URL anymore.
     const params = new URLSearchParams(window.location.search);
-    const urlName = params.get("name") || params.get("candidate");
-    const urlRole = params.get("role") || "Discovery Intake";
-    const urlId = params.get("id") || crypto.randomUUID();
-    const duration = Number(params.get("duration") || 30);
-    const questions = Number(params.get("questions") || 8);
-    setLinkValid(Boolean(urlName));
-    setSessionId(urlId);
-    setCandidateName(urlName || "Assigned candidate");
-    setRole(urlRole || "Assigned role");
-    setDurationMinutes(duration);
-    setMaxQuestions(questions);
-    setSecondsRemaining(duration * 60);
+    const token = params.get("token");
+    if (!token) {
+      setLinkValid(false);
+      setLinkChecking(false);
+      setLinkError("This interview link is missing its access token.");
+      return;
+    }
+
+    interviewToken.current = token;
+    resolveSession(token)
+      .then((config) => {
+        setSessionId(config.id);
+        setCandidateName(config.candidateName || "Assigned candidate");
+        setRole(config.role || "Assigned role");
+        setDurationMinutes(config.durationMinutes);
+        setMaxQuestions(config.maxQuestions);
+        setSecondsRemaining(config.durationMinutes * 60);
+        setLinkValid(true);
+      })
+      .catch((err) => {
+        setLinkValid(false);
+        setLinkError(err instanceof Error ? err.message : "This interview link could not be verified.");
+      })
+      .finally(() => setLinkChecking(false));
   }, []);
 
   const currentQuestion = useMemo(() => {
@@ -476,11 +504,11 @@ export default function InterviewRoom() {
   };
 
   const registerIntegrityWarning = (message: string) => {
-    setIntegrityWarnings((current) => {
-      const next = [message, ...current].slice(0, 8);
-      if (sessionId) updateSession(sessionId, { integrityWarnings: next });
-      return next;
-    });
+    // Phase 6: no more localStorage echo per warning. Integrity events are
+    // persisted to Postgres in bulk at finishInterview() (see
+    // persist_report_data() in backend/app/main.py), same as the transcript
+    // and assessments — there is no live per-event push endpoint for these.
+    setIntegrityWarnings((current) => [message, ...current].slice(0, 8));
   };
 
   const postJson = async <T,>(path: string, payload: object): Promise<T> => {
@@ -786,16 +814,15 @@ export default function InterviewRoom() {
         transcript: fullTranscriptRef.current,
         integrity_warnings: integrityWarnings,
         assessments: assessments.current,
+        // Phase 6: lets the backend persist transcript/integrity/assessments
+        // under this session and mark it completed (persist_report_data()).
+        session_id: sessionId,
       });
       setReport(generated);
-      if (sessionId) {
-        updateSession(sessionId, {
-          status: securityLocked ? "locked" : "completed",
-          completedAt: new Date().toISOString(),
-          integrityWarnings,
-          report: generated,
-          latency,
-        });
+      if (sessionId && interviewToken.current) {
+        updateSessionStatus(sessionId, interviewToken.current, securityLocked ? "locked" : "completed").catch(
+          () => undefined
+        );
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not generate interview report.");
@@ -1039,6 +1066,12 @@ export default function InterviewRoom() {
         method: "POST",
         headers: {
           "Content-Type": "application/sdp",
+          // Phase 6: proves this is a live, active session rather than a
+          // client-supplied string the server just trusted. Falls back to
+          // the pre-Phase-6 anonymous id when there is no token (i.e. the
+          // backend has no DATABASE_URL configured — see
+          // create_realtime_session()'s fallback in backend/app/main.py).
+          "X-Interview-Token": interviewToken.current || "",
           "X-Candidate-Id": sessionId || "anonymous-candidate",
         },
         body: offer.sdp,
@@ -1054,12 +1087,8 @@ export default function InterviewRoom() {
       setTurnNumber(1);
       setState("live");
       setSecondsRemaining(durationMinutes * 60);
-      if (sessionId) {
-        updateSession(sessionId, {
-          status: "in_progress",
-          startedAt: new Date().toISOString(),
-          integrityWarnings,
-        });
+      if (sessionId && interviewToken.current) {
+        updateSessionStatus(sessionId, interviewToken.current, "in_progress").catch(() => undefined);
       }
       addTranscript("System", "Live realtime audio interview started.");
       startVisionMonitoring();
@@ -1736,13 +1765,24 @@ export default function InterviewRoom() {
     .toString()
     .padStart(2, "0")}:${(secondsRemaining % 60).toString().padStart(2, "0")}`;
 
+  if (linkChecking) {
+    return (
+      <main className="shell">
+        <section className="invalid-link">
+          <Lock size={34} />
+          <h1>Verifying interview link...</h1>
+        </section>
+      </main>
+    );
+  }
+
   if (!linkValid) {
     return (
       <main className="shell">
         <section className="invalid-link">
           <Lock size={34} />
           <h1>Interview link required</h1>
-          <p>This page opens only from a generated candidate interview link.</p>
+          <p>{linkError || "This page opens only from a generated candidate interview link."}</p>
         </section>
       </main>
     );

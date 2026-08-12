@@ -3,6 +3,9 @@ import binascii
 import hashlib
 import json
 import os
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated
 
@@ -12,6 +15,7 @@ from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+from app import auth, db
 from app.discovery_reference import DISCOVERY_INTERVIEW_GUIDE
 
 APP_DIR = Path(__file__).resolve().parent
@@ -26,8 +30,23 @@ REALTIME_VOICE = os.getenv("OPENAI_REALTIME_VOICE", "marin")
 INTERVIEW_MODEL = os.getenv("OPENAI_INTERVIEW_MODEL", "gpt-4o-mini")
 VISION_MODEL = os.getenv("OPENAI_VISION_MODEL", "gpt-4.1-mini")
 FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:3000")
+# Phase 6. When unset, session/persistence endpoints 503 (same pattern as a
+# missing OPENAI_API_KEY) but the rest of the app — including the realtime
+# proxy in its pre-Phase-6 anonymous mode — keeps working, so local dev
+# without a Postgres instance is still possible.
+DATABASE_URL = db.DATABASE_URL
 
-app = FastAPI(title="AI Interview Backend", version="0.1.0")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    if DATABASE_URL:
+        await db.run_migrations()
+    yield
+    if DATABASE_URL:
+        await db.close_pool()
+
+
+app = FastAPI(title="AI Interview Backend", version="0.1.0", lifespan=lifespan)
 
 # Phase 2: Realtime function-calling tools. Placement (top-level "tools" /
 # "tool_choice" keys alongside "instructions" and "audio" in the session
@@ -125,10 +144,228 @@ async def health() -> dict[str, str | bool]:
     return {
         "status": "ok",
         "openai_configured": bool(OPENAI_API_KEY),
+        "database_configured": bool(DATABASE_URL),
         "model": REALTIME_MODEL,
         "interview_model": INTERVIEW_MODEL,
         "vision_model": VISION_MODEL,
     }
+
+
+class AnswerAssessment(BaseModel):
+    """Mirrors the record_answer_assessment tool payload (Phase 2). Shared
+    by ReportRequest (assessments passed through at finishInterview) and
+    SessionDetail (assessments persisted to Postgres, Phase 6)."""
+
+    topic: str = ""
+    coverage: str = ""
+    follow_up_needed: bool = False
+    note: str = ""
+
+
+# ── Phase 6: sessions, persisted in Postgres ────────────────────────────
+
+class CreateSessionRequest(BaseModel):
+    candidate_name: str = Field(max_length=120)
+    role: str = Field(default="Discovery Intake", max_length=120)
+    template: str = Field(default="Discovery Intake", max_length=120)
+    duration_minutes: int = Field(default=30, ge=5, le=180)
+    max_questions: int = Field(default=8, ge=1, le=30)
+
+
+class CreateSessionResponse(BaseModel):
+    id: str
+    token: str
+    link: str
+    expires_at: str
+
+
+def require_database() -> None:
+    if not DATABASE_URL:
+        raise HTTPException(status_code=503, detail="DATABASE_URL is not configured on the backend.")
+
+
+@app.post("/api/sessions", response_model=CreateSessionResponse)
+async def create_session(body: CreateSessionRequest) -> CreateSessionResponse:
+    require_database()
+    session_id = str(uuid.uuid4())
+    expires_at = datetime.now(timezone.utc) + timedelta(hours=auth.INTERVIEW_LINK_TTL_HOURS)
+    pool = await db.get_pool()
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO sessions
+                (id, candidate_name, role, template, duration_minutes, max_questions, expires_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            """,
+            session_id,
+            body.candidate_name.strip(),
+            body.role.strip(),
+            body.template.strip(),
+            body.duration_minutes,
+            body.max_questions,
+            expires_at,
+        )
+    token = auth.mint_interview_token(session_id, expires_at)
+    link = f"{FRONTEND_ORIGIN}/?token={token}"
+    return CreateSessionResponse(id=session_id, token=token, link=link, expires_at=expires_at.isoformat())
+
+
+class ResolveSessionRequest(BaseModel):
+    token: str
+
+
+class ResolveSessionResponse(BaseModel):
+    id: str
+    candidate_name: str
+    role: str
+    template: str
+    duration_minutes: int
+    max_questions: int
+    status: str
+
+
+@app.post("/api/sessions/resolve", response_model=ResolveSessionResponse)
+async def resolve_session(body: ResolveSessionRequest) -> ResolveSessionResponse:
+    require_database()
+    session_id = auth.verify_interview_token(body.token)
+    pool = await db.get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT * FROM sessions WHERE id = $1", session_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Interview session not found.")
+        # The JWT's own exp claim already rejects a token past expires_at
+        # (verify_interview_token above), but a session can also expire
+        # while its status is still "created" if the link was never opened —
+        # reflect that in status rather than only in the token check.
+        if row["status"] == "created" and row["expires_at"] < datetime.now(timezone.utc):
+            await conn.execute("UPDATE sessions SET status = 'expired' WHERE id = $1", session_id)
+            raise HTTPException(status_code=401, detail="This interview link has expired.")
+        if row["status"] in ("completed", "locked", "expired"):
+            raise HTTPException(status_code=409, detail=f"This interview session is already {row['status']}.")
+    return ResolveSessionResponse(
+        id=str(row["id"]),
+        candidate_name=row["candidate_name"],
+        role=row["role"],
+        template=row["template"],
+        duration_minutes=row["duration_minutes"],
+        max_questions=row["max_questions"],
+        status=row["status"],
+    )
+
+
+class UpdateSessionStatusRequest(BaseModel):
+    token: str
+    status: str = Field(pattern="^(in_progress|completed|locked)$")
+
+
+@app.post("/api/sessions/{session_id}/status")
+async def update_session_status(session_id: str, body: UpdateSessionStatusRequest) -> dict[str, str]:
+    require_database()
+    token_session_id = auth.verify_interview_token(body.token)
+    if token_session_id != session_id:
+        raise HTTPException(status_code=403, detail="Token does not match this session.")
+    pool = await db.get_pool()
+    async with pool.acquire() as conn:
+        if body.status == "in_progress":
+            await conn.execute(
+                "UPDATE sessions SET status = 'in_progress', started_at = COALESCE(started_at, now()) "
+                "WHERE id = $1",
+                session_id,
+            )
+        else:
+            await conn.execute(
+                "UPDATE sessions SET status = $2, completed_at = now() WHERE id = $1",
+                session_id,
+                body.status,
+            )
+    return {"status": "ok"}
+
+
+class SessionSummary(BaseModel):
+    id: str
+    candidate_name: str
+    role: str
+    template: str
+    duration_minutes: int
+    max_questions: int
+    status: str
+    created_at: str
+    started_at: str | None
+    completed_at: str | None
+
+
+@app.get("/api/sessions", response_model=list[SessionSummary])
+async def list_sessions() -> list[SessionSummary]:
+    # No admin auth in this prototype — see README "Known limitations".
+    require_database()
+    pool = await db.get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("SELECT * FROM sessions ORDER BY created_at DESC LIMIT 200")
+    return [
+        SessionSummary(
+            id=str(row["id"]),
+            candidate_name=row["candidate_name"],
+            role=row["role"],
+            template=row["template"],
+            duration_minutes=row["duration_minutes"],
+            max_questions=row["max_questions"],
+            status=row["status"],
+            created_at=row["created_at"].isoformat(),
+            started_at=row["started_at"].isoformat() if row["started_at"] else None,
+            completed_at=row["completed_at"].isoformat() if row["completed_at"] else None,
+        )
+        for row in rows
+    ]
+
+
+class SessionDetail(SessionSummary):
+    integrity_events: list[str]
+    assessments: list[AnswerAssessment]
+    latency: dict
+
+
+@app.get("/api/sessions/{session_id}", response_model=SessionDetail)
+async def get_session_detail(session_id: str) -> SessionDetail:
+    require_database()
+    pool = await db.get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT * FROM sessions WHERE id = $1", session_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Interview session not found.")
+        integrity_rows = await conn.fetch(
+            "SELECT message FROM integrity_events WHERE session_id = $1 ORDER BY at DESC LIMIT 50",
+            session_id,
+        )
+        assessment_rows = await conn.fetch(
+            "SELECT topic, coverage, follow_up_needed, note FROM assessments "
+            "WHERE session_id = $1 ORDER BY at ASC",
+            session_id,
+        )
+    return SessionDetail(
+        id=str(row["id"]),
+        candidate_name=row["candidate_name"],
+        role=row["role"],
+        template=row["template"],
+        duration_minutes=row["duration_minutes"],
+        max_questions=row["max_questions"],
+        status=row["status"],
+        created_at=row["created_at"].isoformat(),
+        started_at=row["started_at"].isoformat() if row["started_at"] else None,
+        completed_at=row["completed_at"].isoformat() if row["completed_at"] else None,
+        integrity_events=[r["message"] for r in integrity_rows],
+        assessments=[AnswerAssessment(**dict(r)) for r in assessment_rows],
+        latency=SESSION_METRICS.get(session_id, {}),
+    )
+
+
+# ── Phase 4 (extended in Phase 6 to also persist raw per-turn rows) ─────
+
+class TurnMetricEntry(BaseModel):
+    turn_index: int
+    candidate_speech_ended_at: float  # ms since page load (performance.now()); stored as an offset, not wall-clock
+    first_agent_audio_at: float | None = None
+    tool_name: str | None = None
+    tool_ms: float | None = None
 
 
 class SessionMetricsRequest(BaseModel):
@@ -140,33 +377,55 @@ class SessionMetricsRequest(BaseModel):
     tool_turns: int = 0
     avg_tool_ms: float = 0
     router_hit_rate: float = 0
+    turn_details: list[TurnMetricEntry] = Field(default_factory=list)
 
 
-# Phase 4: in-memory latency store, keyed by session_id. Deliberately not a
-# database — Phase 6 replaces this (and the rest of session state) with
-# Postgres. This dict is a legitimate, working implementation for now, not a
-# placeholder: it really does record and can return what was posted, it just
-# does not survive a backend restart.
+# Phase 4: in-memory latency aggregate store, keyed by session_id. The raw
+# per-turn rows (turn_details) additionally get persisted to Postgres below
+# when DATABASE_URL is configured; this dict stays as the fast path the
+# admin dashboard and get_session_detail() read the aggregate from, since
+# p50/p95/etc. are not in the sessions table migration.
 SESSION_METRICS: dict[str, dict] = {}
 
 
 @app.post("/api/session/metrics")
 async def record_session_metrics(body: SessionMetricsRequest) -> dict[str, str]:
     if body.session_id:
-        SESSION_METRICS[body.session_id] = body.model_dump()
+        SESSION_METRICS[body.session_id] = body.model_dump(exclude={"turn_details"})
+        if DATABASE_URL and body.turn_details:
+            now = datetime.now(timezone.utc)
+            pool = await db.get_pool()
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    for turn in body.turn_details:
+                        # candidate_speech_ended_at/first_agent_audio_at arrive as
+                        # performance.now() milliseconds (relative to page load),
+                        # not wall-clock time. Anchoring them to "now" on arrival
+                        # keeps the column a real TIMESTAMPTZ without requiring the
+                        # frontend to reconcile monotonic-clock offsets against
+                        # Date.now() itself, at the cost of turn-to-turn relative
+                        # ordering only being approximate to network/request timing.
+                        await conn.execute(
+                            """
+                            INSERT INTO turn_metrics
+                                (session_id, turn_index, candidate_speech_ended_at,
+                                 first_agent_audio_at, tool_name, tool_ms, at)
+                            VALUES ($1, $2, $3, $4, $5, $6, $7)
+                            """,
+                            body.session_id,
+                            turn.turn_index,
+                            now,
+                            now if turn.first_agent_audio_at is not None else None,
+                            turn.tool_name,
+                            int(turn.tool_ms) if turn.tool_ms is not None else None,
+                            now,
+                        )
     return {"status": "ok"}
 
 
 @app.get("/api/session/metrics/{session_id}")
 async def get_session_metrics(session_id: str) -> dict:
     return SESSION_METRICS.get(session_id, {})
-
-
-class AnswerAssessment(BaseModel):
-    topic: str = ""
-    coverage: str = ""
-    follow_up_needed: bool = False
-    note: str = ""
 
 
 class ReportRequest(BaseModel):
@@ -177,6 +436,10 @@ class ReportRequest(BaseModel):
     # Phase 2: assessments recorded live by the model's record_answer_assessment
     # tool calls during the interview, passed through by the frontend.
     assessments: list[AnswerAssessment] = Field(default_factory=list)
+    # Phase 6: when set and DATABASE_URL is configured, the transcript,
+    # integrity warnings, and assessments below are persisted to Postgres
+    # under this session, and the session is marked completed.
+    session_id: str = Field(default="", max_length=120)
 
 
 class VisionRequest(BaseModel):
@@ -386,9 +649,71 @@ async def generate_report(body: ReportRequest) -> InterviewReport:
     )
     try:
         data = await create_json_report(instructions, prompt)
-        return InterviewReport(**data)
+        report = InterviewReport(**data)
     except Exception:
-        return fallback_report(body)
+        report = fallback_report(body)
+
+    if DATABASE_URL and body.session_id:
+        await persist_report_data(body)
+
+    return report
+
+
+async def persist_report_data(body: ReportRequest) -> None:
+    """Phase 6: bulk-persist the transcript/integrity/assessment data the
+    frontend already sends at finishInterview() into their Postgres tables,
+    and mark the session completed. Best-effort — a persistence failure
+    here must not turn a successfully generated report into a 500 for the
+    candidate, so callers should not let this raise past them uncaught."""
+    try:
+        pool = await db.get_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                for item in body.transcript:
+                    speaker = item.get("speaker", "")
+                    if speaker not in ("AI", "Candidate", "System"):
+                        continue
+                    await conn.execute(
+                        "INSERT INTO transcript_lines (session_id, speaker, text) VALUES ($1, $2, $3)",
+                        body.session_id,
+                        speaker,
+                        item.get("text", ""),
+                    )
+                for message in body.integrity_warnings:
+                    await conn.execute(
+                        "INSERT INTO integrity_events (session_id, message) VALUES ($1, $2)",
+                        body.session_id,
+                        message,
+                    )
+                valid_coverage = {"strong", "partial", "weak", "declined"}
+                for item in body.assessments:
+                    # AnswerAssessment.coverage isn't enum-validated at the
+                    # Pydantic layer (it mirrors whatever the model's tool
+                    # call sent). The assessments.coverage CHECK constraint
+                    # is strict, and one bad value inside this transaction
+                    # would otherwise roll back everything else being
+                    # persisted here — clamp instead of trusting it.
+                    coverage = item.coverage if item.coverage in valid_coverage else "weak"
+                    await conn.execute(
+                        """
+                        INSERT INTO assessments (session_id, topic, coverage, follow_up_needed, note)
+                        VALUES ($1, $2, $3, $4, $5)
+                        """,
+                        body.session_id,
+                        item.topic,
+                        coverage,
+                        item.follow_up_needed,
+                        item.note,
+                    )
+                await conn.execute(
+                    "UPDATE sessions SET status = 'completed', completed_at = now() "
+                    "WHERE id = $1 AND status != 'locked'",
+                    body.session_id,
+                )
+    except Exception:
+        # Deliberately swallowed: see docstring. A real deployment would log
+        # this (Phase 8 adds structured logging) rather than go fully silent.
+        pass
 
 
 @app.post("/api/vision/describe", response_model=VisionResponse)
@@ -522,12 +847,38 @@ def session_config() -> dict:
 async def create_realtime_session(
     request: Request,
     x_candidate_id: Annotated[str | None, Header()] = None,
+    x_interview_token: Annotated[str | None, Header()] = None,
 ) -> Response:
     if not OPENAI_API_KEY:
         raise HTTPException(
             status_code=503,
             detail="OPENAI_API_KEY is not configured on the backend.",
         )
+
+    # Phase 6: gate on a valid, active-session token when Postgres is
+    # configured. Falls back to the pre-Phase-6 anonymous X-Candidate-Id
+    # behavior when it is not, so local dev without Postgres still works —
+    # but in that mode there is no server-side session to gate against, so
+    # the caller is trusted the same way it always was.
+    candidate_identity = x_candidate_id
+    if DATABASE_URL:
+        if not x_interview_token:
+            raise HTTPException(status_code=401, detail="Missing interview token.")
+        session_id = auth.verify_interview_token(x_interview_token)
+        pool = await db.get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT status FROM sessions WHERE id = $1", session_id)
+            if row is None:
+                raise HTTPException(status_code=404, detail="Interview session not found.")
+            if row["status"] not in ("created", "in_progress"):
+                raise HTTPException(status_code=409, detail=f"Interview session is already {row['status']}.")
+            if row["status"] == "created":
+                await conn.execute(
+                    "UPDATE sessions SET status = 'in_progress', started_at = COALESCE(started_at, now()) "
+                    "WHERE id = $1",
+                    session_id,
+                )
+        candidate_identity = session_id
 
     offer_sdp = await request.body()
     if not offer_sdp:
@@ -543,7 +894,7 @@ async def create_realtime_session(
             "https://api.openai.com/v1/realtime/calls",
             headers={
                 "Authorization": f"Bearer {OPENAI_API_KEY}",
-                "OpenAI-Safety-Identifier": safety_identifier(x_candidate_id),
+                "OpenAI-Safety-Identifier": safety_identifier(candidate_identity),
             },
             files=multipart_fields,
         )

@@ -3,3 +3,5 @@ uvicorn[standard]==0.34.0
 python-dotenv==1.0.1
 httpx==0.28.1
 python-multipart==0.0.20
+asyncpg==0.30.0
+PyJWT==2.10.1
