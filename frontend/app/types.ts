@@ -1,10 +1,14 @@
 export type BrowserWindowWithAudio = Window &
   typeof globalThis & {
     webkitAudioContext?: typeof AudioContext;
+    // SpeechRecognition/webkitSpeechRecognition: type-only, used only by the
+    // LEGACY browser Web Speech fallback path in frontend/app/page.tsx.
     SpeechRecognition?: new () => SpeechRecognition;
     webkitSpeechRecognition?: new () => SpeechRecognition;
   };
 
+// Used only by the LEGACY browser Web Speech fallback path in
+// frontend/app/page.tsx; kept so that archived code stays valid if restored.
 export type SpeechRecognitionResultEvent = Event & {
   resultIndex?: number;
   results: {
@@ -18,6 +22,8 @@ export type SpeechRecognitionResultEvent = Event & {
   };
 };
 
+// Used only by the LEGACY browser Web Speech fallback path in
+// frontend/app/page.tsx; kept so that archived code stays valid if restored.
 export type SpeechRecognition = EventTarget & {
   continuous: boolean;
   lang: string;

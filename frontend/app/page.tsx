@@ -52,25 +52,11 @@ const BACKEND_URL = process.env.NEXT_PUBLIC_BACKEND_URL ?? "http://localhost:800
 const REQUEST_TIMEOUT_MS = 28000;
 const REALTIME_TIMEOUT_MS = 14000;
 
-const demoQuestions = [
-  "Hi, thanks for joining. How are you doing today, and can you hear me clearly?",
-  "Great. I will walk through a few realistic project situations and ask how you would handle them. Are you ready to begin?",
-  "Imagine a sales team forwards you a short client brief and asks whether delivery can scope it. Walk me through how you would approach the first conversation.",
-  "A stakeholder gives you a very thin answer like, 'we need a dashboard.' How would you follow up without overwhelming them?",
-  "Imagine you are about to hand a project to delivery, but the user journey is still unclear. How would you handle that risk?",
-  "After a call, leadership asks whether the project is ready. How would you structure your response so it is useful and honest?",
-];
-
-const discoveryQuestions = [
-  "Imagine a sales team forwards you a short client brief and asks whether the project is ready to scope. Walk me through the first things you would try to understand before involving delivery.",
-  "A stakeholder gives you a very thin answer like, 'we need a dashboard.' How would you follow up?",
-  "Imagine the client wants an AI assistant but has not explained their data sources or success criteria. Where would you take the conversation next?",
-  "You are about to hand a project to delivery, but the user journey is still unclear. How would you explain the risk?",
-  "Suppose the happy path is clear but exceptions are not. How would you explore edge cases and handoffs?",
-  "Imagine you have enough information in some areas but big gaps in others. How would you decide whether to keep asking or move forward?",
-  "After a call, leadership asks whether the project is ready. How would you structure the summary so it is useful and honest?",
-  "Imagine delivery will take over next week. What would you include so they do not have to rediscover the same information?",
-];
+// demoQuestions[] and discoveryQuestions[] moved to the LEGACY archive at the
+// bottom of this file — see "LEGACY: browser Web Speech fallback path".
+// The live path no longer drives questions from a hardcoded array; the
+// Realtime model sequences its own questions from DISCOVERY_INTERVIEW_GUIDE
+// (backend/app/discovery_reference.py), injected via session instructions.
 
 const sideQuestionAnswers = [
   {
@@ -219,12 +205,16 @@ export default function InterviewRoom() {
   const candidateResponseTimer = useRef(0);
   const pendingCandidateTranscript = useRef("");
   const candidateTranscriptParts = useRef<string[]>([]);
-  const discoveryQuestionIndex = useRef(0);
-  const currentSpeech = useRef<SpeechSynthesisUtterance | null>(null);
+  // LEGACY refs: only read/written by the archived browser-speech path at the
+  // bottom of this file. Left declared (rather than physically relocated)
+  // because React hooks must stay inside the component body; see the
+  // "LEGACY: browser Web Speech fallback path" block at the bottom.
+  // const discoveryQuestionIndex = useRef(0);
+  // const currentSpeech = useRef<SpeechSynthesisUtterance | null>(null);
+  // const browserRecognition = useRef<SpeechRecognition | null>(null);
+  // const browserRecognitionActive = useRef(false);
   const lastSpokenAiText = useRef("");
   const ignoreTranscriptUntil = useRef(0);
-  const browserRecognition = useRef<SpeechRecognition | null>(null);
-  const browserRecognitionActive = useRef(false);
   const lastAcceptedCandidateText = useRef("");
   const lastAcceptedCandidateAt = useRef(0);
   const lastHandledSideQuestion = useRef("");
@@ -574,9 +564,6 @@ export default function InterviewRoom() {
       window.clearTimeout(candidateResponseTimer.current);
       candidateResponseTimer.current = 0;
     }
-    window.speechSynthesis?.cancel();
-    currentSpeech.current = null;
-    stopBrowserRecognition();
     stopRemoteAudioMonitor();
     candidateInputOpen.current = false;
     realtimeResponseInProgress.current = false;
@@ -584,7 +571,6 @@ export default function InterviewRoom() {
     responseRequestedForCurrentTurn.current = false;
     pendingCandidateTranscript.current = "";
     candidateTranscriptParts.current = [];
-    discoveryQuestionIndex.current = 0;
     lastSpokenAiText.current = "";
     ignoreTranscriptUntil.current = 0;
     lastAcceptedCandidateText.current = "";
@@ -621,129 +607,12 @@ export default function InterviewRoom() {
     candidateTranscriptParts.current = [];
     remoteSilenceStartedAt.current = 0;
     setAiSpeaking(false);
-    startBrowserRecognition();
-  };
-
-  const stopBrowserRecognition = () => {
-    browserRecognitionActive.current = false;
-    const recognition = browserRecognition.current;
-    browserRecognition.current = null;
-    recognition?.abort?.();
-    recognition?.stop();
-  };
-
-  const startBrowserRecognition = () => {
-    if (!candidateInputOpen.current || browserRecognitionActive.current) return;
-    const SpeechRecognitionClass =
-      (window as BrowserWindowWithAudio).SpeechRecognition || (window as BrowserWindowWithAudio).webkitSpeechRecognition;
-    if (!SpeechRecognitionClass) {
-      setError("This browser does not support live speech recognition. Use Chrome or Edge for the interview.");
-      return;
-    }
-
-    const recognition = new SpeechRecognitionClass();
-    browserRecognition.current = recognition;
-    browserRecognitionActive.current = true;
-    recognition.continuous = true;
-    recognition.interimResults = true;
-    recognition.maxAlternatives = 1;
-    recognition.lang = "en-US";
-    recognition.onresult = (event: SpeechRecognitionResultEvent) => {
-      let finalText = "";
-      let interimText = "";
-      for (let index = event.resultIndex ?? 0; index < event.results.length; index += 1) {
-        const result = event.results[index];
-        const transcript = result?.[0]?.transcript ?? "";
-        if (result?.isFinal) finalText += ` ${transcript}`;
-        else interimText += ` ${transcript}`;
-      }
-      const heardText = finalText.trim() || interimText.trim();
-      if (heardText) handleCandidateTranscript(heardText);
-    };
-    recognition.onerror = () => undefined;
-    recognition.onend = () => {
-      browserRecognition.current = null;
-      const shouldRestart = browserRecognitionActive.current && candidateInputOpen.current;
-      if (shouldRestart) window.setTimeout(startBrowserRecognition, 120);
-    };
-    try {
-      recognition.start();
-    } catch {
-      browserRecognitionActive.current = false;
-    }
-  };
-
-  const finishAiSpeech = () => {
-    ignoreTranscriptUntil.current = performance.now() + 180;
-    window.setTimeout(openCandidateInput, 120);
-  };
-
-  const selectHumanizedVoice = () => {
-    if (!window.speechSynthesis) return undefined;
-    const voices = window.speechSynthesis.getVoices();
-    const preferredNames = [
-      "Microsoft Aria",
-      "Microsoft Jenny",
-      "Google US English",
-      "Google UK English Female",
-      "Samantha",
-      "Alex",
-    ];
-    return (
-      preferredNames
-        .map((name) => voices.find((voice) => voice.name.includes(name)))
-        .find(Boolean) ||
-      voices.find((voice) => voice.lang.toLowerCase().startsWith("en") && voice.localService) ||
-      voices.find((voice) => voice.lang.toLowerCase().startsWith("en"))
-    );
-  };
-
-  const speakExactQuestion = (
-    text: string,
-    afterSpeech?: () => void,
-    reopenAfterSpeech = true,
-    countAsInterviewTurn = true
-  ) => {
-    const spokenText = text.trim();
-    if (!spokenText) return;
-
-    window.speechSynthesis?.cancel();
-    candidateInputOpen.current = true;
-    responseRequestedForCurrentTurn.current = true;
-    lastSpokenAiText.current = spokenText;
-    setAiSpeaking(true);
-    startBrowserRecognition();
-    addTranscript("AI", spokenText);
-    if (countAsInterviewTurn) setTurnNumber((current) => Math.min(current + 1, maxQuestions));
-
-    const finishSpeech = () => {
-      if (reopenAfterSpeech) {
-        finishAiSpeech();
-      } else {
-        stopBrowserRecognition();
-        candidateInputOpen.current = false;
-        responseRequestedForCurrentTurn.current = true;
-        setAiSpeaking(false);
-      }
-      afterSpeech?.();
-    };
-
-    if (!voiceEnabled || typeof SpeechSynthesisUtterance === "undefined" || !window.speechSynthesis) {
-      finishSpeech();
-      return;
-    }
-
-    const utterance = new SpeechSynthesisUtterance(spokenText);
-    const selectedVoice = selectHumanizedVoice();
-    if (selectedVoice) utterance.voice = selectedVoice;
-    utterance.lang = selectedVoice?.lang || "en-US";
-    utterance.rate = 0.9;
-    utterance.pitch = 0.96;
-    utterance.volume = 0.95;
-    utterance.onend = finishSpeech;
-    utterance.onerror = finishSpeech;
-    currentSpeech.current = utterance;
-    window.speechSynthesis.speak(utterance);
+    // Realtime audio input is always-on once the peer connection is live;
+    // there is no browser-recognition session to (re)start here anymore.
+    // See "LEGACY: browser Web Speech fallback path" at the bottom of this
+    // file for stopBrowserRecognition/startBrowserRecognition/finishAiSpeech/
+    // selectHumanizedVoice/speakExactQuestion, superseded by the Realtime
+    // WebRTC path (startRealtimeInterview / handleRealtimeEvent below).
   };
 
   const stopRemoteAudioMonitor = () => {
@@ -987,7 +856,8 @@ export default function InterviewRoom() {
   };
 
   const startRealtimeInterview = async () => {
-    if (!canStart || !cameraStream.current) {
+    const camera = cameraStream.current;
+    if (!canStart || !camera) {
       setError("Complete all required checks before starting the interview.");
       return;
     }
@@ -998,17 +868,66 @@ export default function InterviewRoom() {
     closeRealtimeSession();
 
     try {
-      const SpeechRecognitionClass =
-        (window as BrowserWindowWithAudio).SpeechRecognition || (window as BrowserWindowWithAudio).webkitSpeechRecognition;
-      if (!SpeechRecognitionClass) {
-        throw new Error("Live speech recognition is not supported in this browser. Use Chrome or Edge.");
-      }
-
-      const audioTracks = cameraStream.current.getAudioTracks().filter((track) => track.readyState === "live");
+      const micStream = processedMicStream.current ?? camera;
+      const audioTracks = micStream.getAudioTracks().filter((track) => track.readyState === "live");
       if (!audioTracks.length) {
         throw new Error("Microphone is not active. Click Enable camera and mic again.");
       }
       realtimeInputTracks.current = audioTracks;
+
+      const pc = new RTCPeerConnection({
+        iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+      });
+      peerConnection.current = pc;
+
+      pc.ontrack = (event) => {
+        const [remoteStream] = event.streams;
+        if (!remoteStream) return;
+        const agentAudio = new Audio();
+        agentAudio.autoplay = true;
+        agentAudio.muted = !voiceEnabled;
+        agentAudio.srcObject = remoteStream;
+        audioRef.current = agentAudio;
+        agentAudio.play().catch(() => undefined);
+        startRemoteAudioMonitor(remoteStream);
+      };
+
+      pc.onconnectionstatechange = () => {
+        const connectionState = pc.connectionState;
+        if (connectionState === "failed" || connectionState === "disconnected") {
+          addTranscript("System", `Realtime connection ${connectionState}.`);
+          finishInterview(`Realtime connection ${connectionState}.`);
+        }
+      };
+
+      audioTracks.forEach((track) => pc.addTrack(track, micStream));
+
+      const dc = pc.createDataChannel("oai-events");
+      dataChannel.current = dc;
+      dc.onmessage = (event) => handleRealtimeEvent(event.data);
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      if (!offer.sdp) {
+        throw new Error("Could not create a local SDP offer.");
+      }
+
+      const sdpResponse = await fetch(`${BACKEND_URL}/api/realtime/session`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/sdp",
+          "X-Candidate-Id": sessionId || "anonymous-candidate",
+        },
+        body: offer.sdp,
+      });
+      if (!sdpResponse.ok) {
+        throw new Error(await sdpResponse.text());
+      }
+      const answerSdp = await sdpResponse.text();
+      await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+
+      await waitForRealtimeReady(dc);
+
       setTurnNumber(1);
       setState("live");
       setSecondsRemaining(durationMinutes * 60);
@@ -1019,9 +938,10 @@ export default function InterviewRoom() {
           integrityWarnings,
         });
       }
-      addTranscript("System", "Live audio interview started.");
+      addTranscript("System", "Live realtime audio interview started.");
       startVisionMonitoring();
-      speakExactQuestion("Hi, can you hear me clearly? I will ask a few brief workplace questions. Are you ready?");
+      responseRequestedForCurrentTurn.current = true;
+      dc.send(JSON.stringify({ type: "response.create" }));
     } catch (err) {
       closeRealtimeSession();
       setState("ready");
@@ -1113,12 +1033,12 @@ export default function InterviewRoom() {
     return words.length >= 4 && uncommon.length >= Math.ceil(words.length * 0.65);
   };
 
-  const isSkipAnswer = (text: string) => {
-    const normalized = text.toLowerCase().replace(/[^\w\s]/g, " ").replace(/\s+/g, " ").trim();
-    return /\b(i don t know|i dont know|don t know|dont know|not sure|no idea|cannot answer|can t answer|cant answer)\b/.test(
-      normalized
-    );
-  };
+  // isSkipAnswer moved to the LEGACY archive at the bottom of this file. Its
+  // only caller was the old requestRealtimeResponse(), which used it to
+  // prefix "No problem, let's move on" before the next hardcoded question.
+  // The Realtime model's own instructions already cover this case ("if the
+  // candidate says they do not know... do not repeat... move to a different
+  // topic"), so there is nothing left for the client to detect it for.
 
   const getSideQuestionAction = (text: string): SideQuestionAction | null => {
     const normalized = text.toLowerCase().replace(/[^\w\s]/g, " ").replace(/\s+/g, " ").trim();
@@ -1147,7 +1067,11 @@ export default function InterviewRoom() {
     if (asksCameraView) return { vision: "camera" };
 
     if (includesAny(["what is my current question", "current question", "which question", "question number"])) {
-      return { answer: `The current question is: ${getCurrentDiscoveryQuestion()}` };
+      // There is no fixed question array to index into anymore — the model
+      // sequences its own questions. Fall back to the last thing it actually
+      // asked, taken from the live transcript rather than a static list.
+      const lastAiLine = [...fullTranscriptRef.current].reverse().find((line) => line.speaker === "AI")?.text;
+      return { answer: lastAiLine ? `The current question is: ${lastAiLine}` : "Please continue with your current answer." };
     }
 
     const knownAnswer = sideQuestionAnswers.find((item) =>
@@ -1278,103 +1202,22 @@ export default function InterviewRoom() {
     return overlap >= 0.72;
   };
 
-  const getNextDiscoveryQuestion = () => {
-    const limit = Math.min(maxQuestions, discoveryQuestions.length);
-    if (discoveryQuestionIndex.current >= limit) return null;
-    const question = discoveryQuestions[discoveryQuestionIndex.current];
-    discoveryQuestionIndex.current += 1;
-    return question;
-  };
-
-  const getCurrentDiscoveryQuestion = () => {
-    const index = Math.max(0, Math.min(discoveryQuestionIndex.current - 1, discoveryQuestions.length - 1));
-    return discoveryQuestions[index] || discoveryQuestions[0];
-  };
-
-  const respondToSideQuestion = (candidateText: string, sideAction: SideQuestionAction) => {
-    if (
-      !candidateInputOpen.current ||
-      (realtimeResponseInProgress.current && !isSpeakingAiRef.current) ||
-      (responseRequestedForCurrentTurn.current && !isSpeakingAiRef.current)
-    ) {
-      return;
-    }
-
-    const normalized = candidateText.toLowerCase().replace(/[^\w\s]/g, " ").replace(/\s+/g, " ").trim();
-    const now = performance.now();
-    if (normalized === lastHandledSideQuestion.current && now - lastHandledSideQuestionAt.current < 1800) return;
-
-    lastHandledSideQuestion.current = normalized;
-    lastHandledSideQuestionAt.current = now;
-    window.speechSynthesis?.cancel();
-    currentSpeech.current = null;
-    responseRequestedForCurrentTurn.current = true;
-    pendingCandidateTranscript.current = "";
-    candidateTranscriptParts.current = [];
-    if (candidateResponseTimer.current) {
-      window.clearTimeout(candidateResponseTimer.current);
-      candidateResponseTimer.current = 0;
-    }
-
-    addTranscript("Candidate", candidateText);
-    lastAcceptedCandidateText.current = candidateText;
-    lastAcceptedCandidateAt.current = now;
-
-    if (sideAction.answer) {
-      speakExactQuestion(sideAction.answer, undefined, true, false);
-      return;
-    }
-
-    if (sideAction.vision) {
-      const visionSource = sideAction.vision;
-      speakExactQuestion(
-        "Let me check that.",
-        async () => {
-          const description = await describeVisualSource(visionSource);
-          speakExactQuestion(description, undefined, true, false);
-        },
-        false,
-        false
-      );
-    }
-  };
-
-  const handleCandidateTranscript = (text: string) => {
-    const candidateText = normalizeTranscript(text);
-    if (!candidateText || performance.now() < ignoreTranscriptUntil.current) return;
-    const sideAction = getSideQuestionAction(candidateText);
-    if (isSpeakingAiRef.current) {
-      if (!sideAction || isLikelyAiEcho(candidateText)) return;
-      respondToSideQuestion(candidateText, sideAction);
-      return;
-    }
-
-    if (!sideAction && isLikelyAiEcho(candidateText)) return;
-    if (!candidateInputOpen.current || realtimeResponseInProgress.current || !isMeaningfulCandidateTranscript(candidateText)) {
-      return;
-    }
-
-    if (sideAction) {
-      respondToSideQuestion(candidateText, sideAction);
-      return;
-    }
-
-    const normalizedCurrent = candidateText.toLowerCase();
-    const normalizedPrevious = lastAcceptedCandidateText.current.toLowerCase();
-    const isDuplicate =
-      Boolean(normalizedPrevious) &&
-      (normalizedCurrent === normalizedPrevious ||
-        normalizedCurrent.includes(normalizedPrevious) ||
-        normalizedPrevious.includes(normalizedCurrent));
-    if (isDuplicate && performance.now() - lastAcceptedCandidateAt.current < 6000) return;
-
-    pendingCandidateTranscript.current = candidateText;
-    lastCandidateTranscriptAt.current = performance.now();
-    scheduleRealtimeResponseAfterCandidateSettles(candidateText);
-  };
+  // getNextDiscoveryQuestion, getCurrentDiscoveryQuestion, respondToSideQuestion,
+  // and handleCandidateTranscript moved to the LEGACY archive at the bottom of
+  // this file. They existed to serve the browser-speech path: picking the next
+  // question from a hardcoded array and speaking canned side-question answers
+  // via speechSynthesis. The Realtime model now sequences its own questions
+  // (DISCOVERY_INTERVIEW_GUIDE, injected server-side) and can already handle
+  // brief side questions per its session instructions. The deterministic
+  // router (getSideQuestionAction, sideQuestionAnswers) is intentionally left
+  // in place, unwired for now — Phase 2 reconnects it as a fast path that
+  // injects a canned answer via conversation.item.create instead of TTS.
 
   const requestRealtimeResponse = () => {
     if (realtimeResponseInProgress.current || responseRequestedForCurrentTurn.current) {
+      return;
+    }
+    if (!dataChannel.current || dataChannel.current.readyState !== "open") {
       return;
     }
 
@@ -1387,32 +1230,11 @@ export default function InterviewRoom() {
       candidateResponseTimer.current = 0;
     }
     if (latestTranscript) {
-      addTranscript("Candidate", latestTranscript);
       lastAcceptedCandidateText.current = latestTranscript;
       lastAcceptedCandidateAt.current = performance.now();
     }
-    const sideAction = getSideQuestionAction(latestTranscript);
-    if (sideAction?.answer) {
-      speakExactQuestion(sideAction.answer, undefined, true, false);
-      return;
-    }
-    if (sideAction?.vision) {
-      const visionSource = sideAction.vision;
-      speakExactQuestion("Let me check that.", async () => {
-        const description = await describeVisualSource(visionSource);
-        speakExactQuestion(description, undefined, true, false);
-      }, false, false);
-      return;
-    }
-    const nextQuestion = getNextDiscoveryQuestion();
-    if (!nextQuestion) {
-      speakExactQuestion("Thank you. That completes the interview.", () => {
-        finishInterview("Interview completed.");
-      }, false);
-      return;
-    }
-    const skipped = isSkipAnswer(latestTranscript);
-    speakExactQuestion(`${skipped ? "No problem, let's move on. " : ""}${nextQuestion}`);
+    setTurnNumber((current) => Math.min(current + 1, maxQuestions));
+    dataChannel.current.send(JSON.stringify({ type: "response.create" }));
   };
 
   const scheduleRealtimeResponseAfterCandidateSettles = (text: string) => {
@@ -1457,24 +1279,23 @@ export default function InterviewRoom() {
         if (performance.now() < ignoreTranscriptUntil.current) {
           return;
         }
-        const sideAction = getSideQuestionAction(candidateText);
-        if (!sideAction && isLikelyAiEcho(candidateText)) {
-          return;
-        }
-        if (
-          candidateText &&
-          candidateInputOpen.current &&
-          !realtimeResponseInProgress.current &&
-          isMeaningfulCandidateTranscript(candidateText)
-        ) {
-          if (sideAction) {
-            respondToSideQuestion(candidateText, sideAction);
-            return;
+        // NOTE: the deterministic side-question router (getSideQuestionAction)
+        // is not consulted here yet — it answered by speaking through the now
+        // -archived browser TTS path. Phase 2 reconnects it as a fast path
+        // that injects a canned answer via conversation.item.create. Until
+        // then every candidate turn, side question or not, goes to the model.
+        if (!isLikelyAiEcho(candidateText)) {
+          if (
+            candidateText &&
+            candidateInputOpen.current &&
+            !realtimeResponseInProgress.current &&
+            isMeaningfulCandidateTranscript(candidateText)
+          ) {
+            candidateTranscriptParts.current.push(candidateText);
+            const combinedCandidateText = normalizeTranscript(candidateTranscriptParts.current.join(" "));
+            addTranscript("Candidate", candidateText);
+            scheduleRealtimeResponseAfterCandidateSettles(combinedCandidateText);
           }
-          candidateTranscriptParts.current.push(candidateText);
-          const combinedCandidateText = normalizeTranscript(candidateTranscriptParts.current.join(" "));
-          addTranscript("Candidate", candidateText);
-          scheduleRealtimeResponseAfterCandidateSettles(combinedCandidateText);
         }
       }
 
@@ -1497,6 +1318,19 @@ export default function InterviewRoom() {
 
       if (event.type === "input_audio_buffer.speech_stopped") setError("");
 
+      // Agent speech-state tracking for the Realtime WebRTC path. The actual
+      // audio plays over the media track (see ontrack in startRealtimeInterview);
+      // these data-channel events just tell us when the agent starts and
+      // finishes talking so the UI and turn-taking state stay in sync.
+      if (event.type === "response.output_audio.delta") {
+        setAiSpeaking(true);
+      }
+
+      if (event.type === "response.done") {
+        ignoreTranscriptUntil.current = performance.now() + 180;
+        window.setTimeout(openCandidateInput, 120);
+      }
+
       if (event.type === "error") {
         openCandidateInput();
         addTranscript("System", event.error?.message ?? "Realtime event error.");
@@ -1506,18 +1340,9 @@ export default function InterviewRoom() {
     }
   };
 
-  const startDemo = () => {
-    setState("demo");
-    demoIndex.current = 0;
-    const first = demoQuestions[0];
-    addTranscript("AI", first);
-  };
-
-  const nextDemoQuestion = () => {
-    demoIndex.current = Math.min(demoIndex.current + 1, demoQuestions.length - 1);
-    const question = demoQuestions[demoIndex.current];
-    addTranscript("AI", question);
-  };
+  // startDemo/nextDemoQuestion moved to the LEGACY archive at the bottom of
+  // this file — the demo mode existed only to compensate for the old
+  // browser-speech path having no real model in the loop.
 
   const endInterview = () => {
     finishInterview("Interview ended and media tracks stopped.");
@@ -1769,3 +1594,287 @@ function StatusItem({
     </div>
   );
 }
+
+// ─────────────────────────────────────────────────────────────
+// LEGACY: browser Web Speech fallback path.
+// Superseded by the OpenAI Realtime WebRTC path in Phase 1.
+// Retained deliberately as a restore point, not abandoned work.
+// Do not re-enable without also disabling startRealtimeInterview().
+// ─────────────────────────────────────────────────────────────
+//
+// Everything below was live before the Phase 1 Realtime migration: browser
+// SpeechRecognition for candidate STT, speechSynthesis for AI TTS, a
+// hardcoded discovery-question array driving the question sequence, and a
+// scripted demo mode that stood in for having a real model in the loop.
+//
+// Restoring this path requires re-adding these refs near the top of
+// InterviewRoom() (they were commented out in place, not deleted, because
+// React hooks must stay inside the component body — see around
+// `const lastSpokenAiText = useRef("");`):
+//
+//   const discoveryQuestionIndex = useRef(0);
+//   const currentSpeech = useRef<SpeechSynthesisUtterance | null>(null);
+//   const browserRecognition = useRef<SpeechRecognition | null>(null);
+//   const browserRecognitionActive = useRef(false);
+//
+// ---- module-scope question banks ----
+//
+// const demoQuestions = [
+//   "Hi, thanks for joining. How are you doing today, and can you hear me clearly?",
+//   "Great. I will walk through a few realistic project situations and ask how you would handle them. Are you ready to begin?",
+//   "Imagine a sales team forwards you a short client brief and asks whether delivery can scope it. Walk me through how you would approach the first conversation.",
+//   "A stakeholder gives you a very thin answer like, 'we need a dashboard.' How would you follow up without overwhelming them?",
+//   "Imagine you are about to hand a project to delivery, but the user journey is still unclear. How would you handle that risk?",
+//   "After a call, leadership asks whether the project is ready. How would you structure your response so it is useful and honest?",
+// ];
+//
+// const discoveryQuestions = [
+//   "Imagine a sales team forwards you a short client brief and asks whether the project is ready to scope. Walk me through the first things you would try to understand before involving delivery.",
+//   "A stakeholder gives you a very thin answer like, 'we need a dashboard.' How would you follow up?",
+//   "Imagine the client wants an AI assistant but has not explained their data sources or success criteria. Where would you take the conversation next?",
+//   "You are about to hand a project to delivery, but the user journey is still unclear. How would you explain the risk?",
+//   "Suppose the happy path is clear but exceptions are not. How would you explore edge cases and handoffs?",
+//   "Imagine you have enough information in some areas but big gaps in others. How would you decide whether to keep asking or move forward?",
+//   "After a call, leadership asks whether the project is ready. How would you structure the summary so it is useful and honest?",
+//   "Imagine delivery will take over next week. What would you include so they do not have to rediscover the same information?",
+// ];
+//
+// ---- component-scope functions (declare inside InterviewRoom()) ----
+//
+// const stopBrowserRecognition = () => {
+//   browserRecognitionActive.current = false;
+//   const recognition = browserRecognition.current;
+//   browserRecognition.current = null;
+//   recognition?.abort?.();
+//   recognition?.stop();
+// };
+//
+// const startBrowserRecognition = () => {
+//   if (!candidateInputOpen.current || browserRecognitionActive.current) return;
+//   const SpeechRecognitionClass =
+//     (window as BrowserWindowWithAudio).SpeechRecognition || (window as BrowserWindowWithAudio).webkitSpeechRecognition;
+//   if (!SpeechRecognitionClass) {
+//     setError("This browser does not support live speech recognition. Use Chrome or Edge for the interview.");
+//     return;
+//   }
+//
+//   const recognition = new SpeechRecognitionClass();
+//   browserRecognition.current = recognition;
+//   browserRecognitionActive.current = true;
+//   recognition.continuous = true;
+//   recognition.interimResults = true;
+//   recognition.maxAlternatives = 1;
+//   recognition.lang = "en-US";
+//   recognition.onresult = (event: SpeechRecognitionResultEvent) => {
+//     let finalText = "";
+//     let interimText = "";
+//     for (let index = event.resultIndex ?? 0; index < event.results.length; index += 1) {
+//       const result = event.results[index];
+//       const transcript = result?.[0]?.transcript ?? "";
+//       if (result?.isFinal) finalText += ` ${transcript}`;
+//       else interimText += ` ${transcript}`;
+//     }
+//     const heardText = finalText.trim() || interimText.trim();
+//     if (heardText) handleCandidateTranscript(heardText);
+//   };
+//   recognition.onerror = () => undefined;
+//   recognition.onend = () => {
+//     browserRecognition.current = null;
+//     const shouldRestart = browserRecognitionActive.current && candidateInputOpen.current;
+//     if (shouldRestart) window.setTimeout(startBrowserRecognition, 120);
+//   };
+//   try {
+//     recognition.start();
+//   } catch {
+//     browserRecognitionActive.current = false;
+//   }
+// };
+//
+// const finishAiSpeech = () => {
+//   ignoreTranscriptUntil.current = performance.now() + 180;
+//   window.setTimeout(openCandidateInput, 120);
+// };
+//
+// const selectHumanizedVoice = () => {
+//   if (!window.speechSynthesis) return undefined;
+//   const voices = window.speechSynthesis.getVoices();
+//   const preferredNames = [
+//     "Microsoft Aria",
+//     "Microsoft Jenny",
+//     "Google US English",
+//     "Google UK English Female",
+//     "Samantha",
+//     "Alex",
+//   ];
+//   return (
+//     preferredNames
+//       .map((name) => voices.find((voice) => voice.name.includes(name)))
+//       .find(Boolean) ||
+//     voices.find((voice) => voice.lang.toLowerCase().startsWith("en") && voice.localService) ||
+//     voices.find((voice) => voice.lang.toLowerCase().startsWith("en"))
+//   );
+// };
+//
+// const speakExactQuestion = (
+//   text: string,
+//   afterSpeech?: () => void,
+//   reopenAfterSpeech = true,
+//   countAsInterviewTurn = true
+// ) => {
+//   const spokenText = text.trim();
+//   if (!spokenText) return;
+//
+//   window.speechSynthesis?.cancel();
+//   candidateInputOpen.current = true;
+//   responseRequestedForCurrentTurn.current = true;
+//   lastSpokenAiText.current = spokenText;
+//   setAiSpeaking(true);
+//   startBrowserRecognition();
+//   addTranscript("AI", spokenText);
+//   if (countAsInterviewTurn) setTurnNumber((current) => Math.min(current + 1, maxQuestions));
+//
+//   const finishSpeech = () => {
+//     if (reopenAfterSpeech) {
+//       finishAiSpeech();
+//     } else {
+//       stopBrowserRecognition();
+//       candidateInputOpen.current = false;
+//       responseRequestedForCurrentTurn.current = true;
+//       setAiSpeaking(false);
+//     }
+//     afterSpeech?.();
+//   };
+//
+//   if (!voiceEnabled || typeof SpeechSynthesisUtterance === "undefined" || !window.speechSynthesis) {
+//     finishSpeech();
+//     return;
+//   }
+//
+//   const utterance = new SpeechSynthesisUtterance(spokenText);
+//   const selectedVoice = selectHumanizedVoice();
+//   if (selectedVoice) utterance.voice = selectedVoice;
+//   utterance.lang = selectedVoice?.lang || "en-US";
+//   utterance.rate = 0.9;
+//   utterance.pitch = 0.96;
+//   utterance.volume = 0.95;
+//   utterance.onend = finishSpeech;
+//   utterance.onerror = finishSpeech;
+//   currentSpeech.current = utterance;
+//   window.speechSynthesis.speak(utterance);
+// };
+//
+// const isSkipAnswer = (text: string) => {
+//   const normalized = text.toLowerCase().replace(/[^\w\s]/g, " ").replace(/\s+/g, " ").trim();
+//   return /\b(i don t know|i dont know|don t know|dont know|not sure|no idea|cannot answer|can t answer|cant answer)\b/.test(
+//     normalized
+//   );
+// };
+//
+// const getNextDiscoveryQuestion = () => {
+//   const limit = Math.min(maxQuestions, discoveryQuestions.length);
+//   if (discoveryQuestionIndex.current >= limit) return null;
+//   const question = discoveryQuestions[discoveryQuestionIndex.current];
+//   discoveryQuestionIndex.current += 1;
+//   return question;
+// };
+//
+// const getCurrentDiscoveryQuestion = () => {
+//   const index = Math.max(0, Math.min(discoveryQuestionIndex.current - 1, discoveryQuestions.length - 1));
+//   return discoveryQuestions[index] || discoveryQuestions[0];
+// };
+//
+// const respondToSideQuestion = (candidateText: string, sideAction: SideQuestionAction) => {
+//   if (
+//     !candidateInputOpen.current ||
+//     (realtimeResponseInProgress.current && !isSpeakingAiRef.current) ||
+//     (responseRequestedForCurrentTurn.current && !isSpeakingAiRef.current)
+//   ) {
+//     return;
+//   }
+//
+//   const normalized = candidateText.toLowerCase().replace(/[^\w\s]/g, " ").replace(/\s+/g, " ").trim();
+//   const now = performance.now();
+//   if (normalized === lastHandledSideQuestion.current && now - lastHandledSideQuestionAt.current < 1800) return;
+//
+//   lastHandledSideQuestion.current = normalized;
+//   lastHandledSideQuestionAt.current = now;
+//   window.speechSynthesis?.cancel();
+//   currentSpeech.current = null;
+//   responseRequestedForCurrentTurn.current = true;
+//   pendingCandidateTranscript.current = "";
+//   candidateTranscriptParts.current = [];
+//   if (candidateResponseTimer.current) {
+//     window.clearTimeout(candidateResponseTimer.current);
+//     candidateResponseTimer.current = 0;
+//   }
+//
+//   addTranscript("Candidate", candidateText);
+//   lastAcceptedCandidateText.current = candidateText;
+//   lastAcceptedCandidateAt.current = now;
+//
+//   if (sideAction.answer) {
+//     speakExactQuestion(sideAction.answer, undefined, true, false);
+//     return;
+//   }
+//
+//   if (sideAction.vision) {
+//     const visionSource = sideAction.vision;
+//     speakExactQuestion(
+//       "Let me check that.",
+//       async () => {
+//         const description = await describeVisualSource(visionSource);
+//         speakExactQuestion(description, undefined, true, false);
+//       },
+//       false,
+//       false
+//     );
+//   }
+// };
+//
+// const handleCandidateTranscript = (text: string) => {
+//   const candidateText = normalizeTranscript(text);
+//   if (!candidateText || performance.now() < ignoreTranscriptUntil.current) return;
+//   const sideAction = getSideQuestionAction(candidateText);
+//   if (isSpeakingAiRef.current) {
+//     if (!sideAction || isLikelyAiEcho(candidateText)) return;
+//     respondToSideQuestion(candidateText, sideAction);
+//     return;
+//   }
+//
+//   if (!sideAction && isLikelyAiEcho(candidateText)) return;
+//   if (!candidateInputOpen.current || realtimeResponseInProgress.current || !isMeaningfulCandidateTranscript(candidateText)) {
+//     return;
+//   }
+//
+//   if (sideAction) {
+//     respondToSideQuestion(candidateText, sideAction);
+//     return;
+//   }
+//
+//   const normalizedCurrent = candidateText.toLowerCase();
+//   const normalizedPrevious = lastAcceptedCandidateText.current.toLowerCase();
+//   const isDuplicate =
+//     Boolean(normalizedPrevious) &&
+//     (normalizedCurrent === normalizedPrevious ||
+//       normalizedCurrent.includes(normalizedPrevious) ||
+//       normalizedPrevious.includes(normalizedCurrent));
+//   if (isDuplicate && performance.now() - lastAcceptedCandidateAt.current < 6000) return;
+//
+//   pendingCandidateTranscript.current = candidateText;
+//   lastCandidateTranscriptAt.current = performance.now();
+//   scheduleRealtimeResponseAfterCandidateSettles(candidateText);
+// };
+//
+// const startDemo = () => {
+//   setState("demo");
+//   demoIndex.current = 0;
+//   const first = demoQuestions[0];
+//   addTranscript("AI", first);
+// };
+//
+// const nextDemoQuestion = () => {
+//   demoIndex.current = Math.min(demoIndex.current + 1, demoQuestions.length - 1);
+//   const question = demoQuestions[demoIndex.current];
+//   addTranscript("AI", question);
+// };
+// ─────────────────────────────────────────────────────────────
