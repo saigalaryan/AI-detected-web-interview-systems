@@ -1,13 +1,17 @@
+import asyncio
 import base64
 import binascii
 import hashlib
 import json
+import logging
 import os
+import random
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Awaitable, Callable
 
 import httpx
 from dotenv import load_dotenv
@@ -36,12 +40,70 @@ FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:3000")
 # without a Postgres instance is still possible.
 DATABASE_URL = db.DATABASE_URL
 
+# ── Phase 8: structured logging ──────────────────────────────────────
+# Every line is one JSON object (pre-serialized here, not via logging's
+# `extra=` mechanism — several obvious field names like "message" collide
+# with reserved LogRecord attributes, so building the dict ourselves and
+# logging the finished JSON string sidesteps that entirely). session_id is
+# always present, even if empty, so log lines are greppable/filterable by
+# session uniformly.
+logging.basicConfig(level=logging.INFO, format="%(message)s")
+_log = logging.getLogger("interview")
+
+
+def log_event(event: str, session_id: str = "", **fields) -> None:
+    _log.info(json.dumps({"event": event, "session_id": session_id, **fields}, default=str))
+
+
+# ── Phase 8: shared HTTP client + retry with jitter ──────────────────
+# Hoisted to module level with connection limits, instead of a new
+# httpx.AsyncClient() per request (what every endpoint below did before
+# this phase) — that reused connections across requests instead of paying
+# a fresh TCP+TLS handshake on every OpenAI call.
+HTTP_CLIENT = httpx.AsyncClient(
+    timeout=30.0,
+    limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+)
+
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+
+
+async def call_with_retry(
+    request_fn: Callable[[], Awaitable[httpx.Response]],
+    max_retries: int = 3,
+    base_delay_seconds: float = 0.5,
+) -> httpx.Response:
+    """Retries only on 429 and 5xx — anything else (400, 401, 404, ...) is
+    the caller's own mistake and retrying it won't help. Exponential
+    backoff **with jitter**: without the random component, every client
+    hitting the same rate limit or outage retries on the same schedule and
+    the retries themselves recreate the spike that caused the failures."""
+    response: httpx.Response | None = None
+    for attempt in range(max_retries + 1):
+        response = await request_fn()
+        if response.status_code not in RETRYABLE_STATUS_CODES:
+            return response
+        if attempt == max_retries:
+            break
+        delay = base_delay_seconds * (2**attempt) + random.uniform(0, base_delay_seconds)
+        log_event(
+            "http_retry",
+            attempt=attempt + 1,
+            max_retries=max_retries,
+            status_code=response.status_code,
+            delay_seconds=round(delay, 2),
+        )
+        await asyncio.sleep(delay)
+    assert response is not None
+    return response
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     if DATABASE_URL:
         await db.run_migrations()
     yield
+    await HTTP_CLIENT.aclose()
     if DATABASE_URL:
         await db.close_pool()
 
@@ -207,6 +269,7 @@ async def create_session(body: CreateSessionRequest) -> CreateSessionResponse:
         )
     token = auth.mint_interview_token(session_id, expires_at)
     link = f"{FRONTEND_ORIGIN}/?token={token}"
+    log_event("session_created", session_id=session_id, duration_minutes=body.duration_minutes)
     return CreateSessionResponse(id=session_id, token=token, link=link, expires_at=expires_at.isoformat())
 
 
@@ -239,9 +302,12 @@ async def resolve_session(body: ResolveSessionRequest) -> ResolveSessionResponse
         # reflect that in status rather than only in the token check.
         if row["status"] == "created" and row["expires_at"] < datetime.now(timezone.utc):
             await conn.execute("UPDATE sessions SET status = 'expired' WHERE id = $1", session_id)
+            log_event("session_resolve_failed", session_id=session_id, reason="expired")
             raise HTTPException(status_code=401, detail="This interview link has expired.")
         if row["status"] in ("completed", "locked", "expired"):
+            log_event("session_resolve_failed", session_id=session_id, reason=row["status"])
             raise HTTPException(status_code=409, detail=f"This interview session is already {row['status']}.")
+    log_event("session_resolved", session_id=session_id, status=row["status"])
     return ResolveSessionResponse(
         id=str(row["id"]),
         candidate_name=row["candidate_name"],
@@ -445,10 +511,39 @@ class ReportRequest(BaseModel):
 class VisionRequest(BaseModel):
     image_data_url: str = Field(max_length=1_200_000)
     source: str = Field(default="camera", max_length=30)
+    # Phase 8: rate-limiting key. Optional so a caller with no session
+    # context still works, just shares one "anonymous" bucket with every
+    # other caller that also sent no session_id.
+    session_id: str = Field(default="", max_length=120)
 
 
 class VisionResponse(BaseModel):
     description: str
+
+
+# Phase 8: per-session rate limiting on /api/vision/describe. The vision
+# monitor alone polls roughly every 5-6.5s per live session (Phase 1's
+# pre-warm intervals), so a legitimate session makes ~10-12 calls/minute;
+# this allows a comfortable multiple of that before rejecting with 429.
+# In-memory sliding window, not persisted — acceptable for a single-process
+# prototype; a multi-worker deployment would need this in Postgres or Redis
+# instead, same caveat as the Phase 4 SESSION_METRICS dict.
+VISION_RATE_LIMIT_MAX = 30
+VISION_RATE_LIMIT_WINDOW_SECONDS = 60.0
+_vision_request_times: dict[str, list[float]] = {}
+
+
+def check_vision_rate_limit(session_key: str) -> None:
+    now = time.monotonic()
+    window_start = now - VISION_RATE_LIMIT_WINDOW_SECONDS
+    recent = [t for t in _vision_request_times.get(session_key, []) if t > window_start]
+    if len(recent) >= VISION_RATE_LIMIT_MAX:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many vision requests for this session. Please slow down.",
+        )
+    recent.append(now)
+    _vision_request_times[session_key] = recent
 
 
 def image_dimensions_from_data_url(data_url: str) -> tuple[int, int] | None:
@@ -545,15 +640,17 @@ async def create_json_report(instructions: str, prompt: str) -> dict:
         "max_tokens": 2200,
     }
 
-    async with httpx.AsyncClient(timeout=35.0) as client:
-        response = await client.post(
+    response = await call_with_retry(
+        lambda: HTTP_CLIENT.post(
             "https://api.openai.com/v1/chat/completions",
             headers={
                 "Authorization": f"Bearer {OPENAI_API_KEY}",
                 "Content-Type": "application/json",
             },
             json=payload,
+            timeout=35.0,
         )
+    )
 
     if response.status_code >= 400:
         raise HTTPException(status_code=response.status_code, detail=response.text)
@@ -650,8 +747,10 @@ async def generate_report(body: ReportRequest) -> InterviewReport:
     try:
         data = await create_json_report(instructions, prompt)
         report = InterviewReport(**data)
-    except Exception:
+        log_event("report_generated", session_id=body.session_id, fallback_used=False)
+    except Exception as exc:
         report = fallback_report(body)
+        log_event("report_generated", session_id=body.session_id, fallback_used=True, error=str(exc))
 
     if DATABASE_URL and body.session_id:
         await persist_report_data(body)
@@ -710,16 +809,17 @@ async def persist_report_data(body: ReportRequest) -> None:
                     "WHERE id = $1 AND status != 'locked'",
                     body.session_id,
                 )
-    except Exception:
-        # Deliberately swallowed: see docstring. A real deployment would log
-        # this (Phase 8 adds structured logging) rather than go fully silent.
-        pass
+    except Exception as exc:
+        # Deliberately swallowed past the caller: see docstring. Logged
+        # (Phase 8) rather than going fully silent.
+        log_event("persist_report_failed", session_id=body.session_id, error=str(exc))
 
 
 @app.post("/api/vision/describe", response_model=VisionResponse)
 async def describe_vision_frame(body: VisionRequest) -> VisionResponse:
     if not OPENAI_API_KEY:
         raise HTTPException(status_code=503, detail="OPENAI_API_KEY is not configured on the backend.")
+    check_vision_rate_limit(body.session_id or "anonymous")
     if not body.image_data_url.startswith("data:image/"):
         raise HTTPException(status_code=400, detail="Expected an image data URL.")
 
@@ -754,19 +854,23 @@ async def describe_vision_frame(body: VisionRequest) -> VisionResponse:
         "temperature": 0,
     }
 
-    async with httpx.AsyncClient(timeout=12.0) as client:
-        response = await client.post(
+    response = await call_with_retry(
+        lambda: HTTP_CLIENT.post(
             "https://api.openai.com/v1/chat/completions",
             headers={
                 "Authorization": f"Bearer {OPENAI_API_KEY}",
                 "Content-Type": "application/json",
             },
             json=payload,
+            timeout=12.0,
         )
+    )
 
     if response.status_code >= 400:
+        log_event("vision_describe_failed", session_id=body.session_id, status_code=response.status_code)
         raise HTTPException(status_code=response.status_code, detail=response.text)
     description = response.json()["choices"][0]["message"]["content"].strip()
+    log_event("vision_describe", session_id=body.session_id, source=source)
     return VisionResponse(description=description)
 
 
@@ -889,20 +993,28 @@ async def create_realtime_session(
         "session": (None, json.dumps(session_config()), "application/json"),
     }
 
-    async with httpx.AsyncClient(timeout=45.0) as client:
-        upstream = await client.post(
+    upstream = await call_with_retry(
+        lambda: HTTP_CLIENT.post(
             "https://api.openai.com/v1/realtime/calls",
             headers={
                 "Authorization": f"Bearer {OPENAI_API_KEY}",
                 "OpenAI-Safety-Identifier": safety_identifier(candidate_identity),
             },
             files=multipart_fields,
+            timeout=45.0,
         )
+    )
 
     if upstream.status_code >= 400:
+        log_event(
+            "realtime_session_failed",
+            session_id=candidate_identity or "",
+            status_code=upstream.status_code,
+        )
         raise HTTPException(
             status_code=upstream.status_code,
             detail=upstream.text,
         )
 
+    log_event("realtime_session_created", session_id=candidate_identity or "")
     return Response(content=upstream.text, media_type="application/sdp")

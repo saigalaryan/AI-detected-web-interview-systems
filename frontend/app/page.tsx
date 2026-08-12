@@ -572,6 +572,8 @@ export default function InterviewRoom() {
     const result = await postJson<VisionResponse>("/api/vision/describe", {
       image_data_url,
       source,
+      // Phase 8: rate-limiting key on the backend (check_vision_rate_limit).
+      session_id: sessionId,
     });
     const now = Date.now();
     if (source === "camera") {
