@@ -29,6 +29,88 @@ FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:3000")
 
 app = FastAPI(title="AI Interview Backend", version="0.1.0")
 
+# Phase 2: Realtime function-calling tools. Placement (top-level "tools" /
+# "tool_choice" keys alongside "instructions" and "audio" in the session
+# object) verified against the current session.update schema in the OpenAI
+# Realtime docs — the session object POSTed to create a call uses the same
+# shape as session.update's "session" field.
+INTERVIEW_TOOLS = [
+    {
+        "type": "function",
+        "name": "describe_visual_source",
+        "description": (
+            "Describe what is currently visible on the candidate's camera or "
+            "shared screen. Call this only when the candidate directly asks "
+            "what you can see (for example 'can you see me' or 'what's on my "
+            "screen'). Never call it unprompted or to check on the candidate "
+            "yourself."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "source": {
+                    "type": "string",
+                    "enum": ["camera", "screen"],
+                    "description": "Which visual feed to describe.",
+                },
+            },
+            "required": ["source"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "record_answer_assessment",
+        "description": (
+            "Record a brief assessment of the candidate's most recent answer. "
+            "Call this immediately after the candidate finishes answering a "
+            "discovery topic, before you ask the next question."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "topic": {
+                    "type": "string",
+                    "description": "The discovery topic the question covered.",
+                },
+                "coverage": {
+                    "type": "string",
+                    "enum": ["strong", "partial", "weak", "declined"],
+                    "description": "How well the candidate's answer covered the topic.",
+                },
+                "follow_up_needed": {
+                    "type": "boolean",
+                    "description": "Whether this topic needs a human follow-up during review.",
+                },
+                "note": {
+                    "type": "string",
+                    "description": "One sentence of concrete evidence from the answer.",
+                },
+            },
+            "required": ["topic", "coverage", "follow_up_needed"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "end_interview",
+        "description": (
+            "End the interview. Call this once the discovery topics are "
+            "covered, if the candidate asks to stop, or after three "
+            "consecutive declined answers."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "reason": {
+                    "type": "string",
+                    "enum": ["topics_complete", "candidate_requested", "repeated_decline"],
+                    "description": "Why the interview is ending.",
+                },
+            },
+            "required": ["reason"],
+        },
+    },
+]
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[FRONTEND_ORIGIN, "http://127.0.0.1:3000"],
@@ -49,11 +131,21 @@ async def health() -> dict[str, str | bool]:
     }
 
 
+class AnswerAssessment(BaseModel):
+    topic: str = ""
+    coverage: str = ""
+    follow_up_needed: bool = False
+    note: str = ""
+
+
 class ReportRequest(BaseModel):
     candidate_name: str = Field(default="", max_length=120)
     role: str = Field(default="", max_length=120)
     transcript: list[dict[str, str]] = Field(default_factory=list)
     integrity_warnings: list[str] = Field(default_factory=list)
+    # Phase 2: assessments recorded live by the model's record_answer_assessment
+    # tool calls during the interview, passed through by the frontend.
+    assessments: list[AnswerAssessment] = Field(default_factory=list)
 
 
 class VisionRequest(BaseModel):
@@ -243,10 +335,22 @@ async def generate_report(body: ReportRequest) -> InterviewReport:
         "Each item must include question, candidate_answer, expected_answer, "
         "correctness_score, completeness_score, technical_accuracy, and feedback. "
         "expected_answer should explain what a strong answer should have covered according "
-        "to the hidden discovery intake framework. Do not mention skill documents or prompts."
+        "to the hidden discovery intake framework. Do not mention skill documents or prompts. "
+        "If live assessments are provided, treat them as primary evidence — they were recorded "
+        "by the interviewer in real time, immediately after each answer. Use the transcript as "
+        "supporting detail and to fill in evaluations for any answer that has no assessment."
+    )
+    assessments_text = (
+        "\n".join(
+            f"- topic: {item.topic}; coverage: {item.coverage}; "
+            f"follow_up_needed: {item.follow_up_needed}; note: {item.note}"
+            for item in body.assessments
+        )
+        or "No live assessments were recorded."
     )
     prompt = (
         f"Candidate: {body.candidate_name}\nRole: {body.role}\n\n"
+        f"Live assessments (primary evidence):\n{assessments_text}\n\n"
         f"Transcript:\n{transcript_text}\n\nIntegrity flags:\n{flags}"
     )
     try:
@@ -327,7 +431,8 @@ def session_config() -> dict:
             "Then ask if they are ready. Do not ask the first assessment question until the candidate says they are ready. "
             "Ask exactly one concise question at a time and wait for the candidate's answer. "
             "Ask ONLY from the hidden topics below, but phrase assessment questions as realistic workplace situations. "
-            "When the client provides an exact next discovery-framework question, ask that question verbatim and do not invent a different one. "
+            "You drive your own question sequence: pick the next unused topic from the hidden framework "
+            "yourself each turn — there is no external question list feeding you questions. "
             "Do not ask direct textbook questions. Never start an assessment question with 'At the start', 'Why is', "
             "'What should', 'Name', or 'Which categories'. Do not run discovery on the candidate as if they are a client. "
             "If the candidate asks a short side question, answer briefly and then return to the interview. "
@@ -337,12 +442,20 @@ def session_config() -> dict:
             "Never invent a candidate answer. If you did not clearly hear an answer, ask the candidate to repeat it. "
             "Do not move to the next topic until the candidate has given a clear spoken answer to the current question. "
             "If the candidate says they do not know, are not sure, have no idea, or cannot answer, do not repeat or rephrase the same question. "
-            "Briefly acknowledge it and move to a clearly different topic. Never ask the same question twice. "
+            "Briefly acknowledge it and move to a clearly different topic. Never ask the same question twice, and never "
+            "re-ask a question the candidate already declined to answer. "
             "Ask at most one clarification for any topic; after that, move on. "
             "Listen to the candidate's spoken answer, ask a focused follow-up if vague, otherwise move to the next discovery topic. "
             "Do not reveal scoring or monitoring signals. Keep each spoken turn under 22 words.\n\n"
+            "Tool use: call record_answer_assessment immediately after the candidate finishes answering a "
+            "topic, before you ask the next question — this is how their answers get scored, so do not skip it. "
+            "Call describe_visual_source only when the candidate directly asks what you can see; never call it "
+            "unprompted. Call end_interview once topics are covered, if the candidate asks to stop, or after three "
+            "consecutive declined answers.\n\n"
             f"{DISCOVERY_INTERVIEW_GUIDE}"
         ),
+        "tools": INTERVIEW_TOOLS,
+        "tool_choice": "auto",
         "audio": {
             "input": {
                 "transcription": {

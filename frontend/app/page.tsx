@@ -48,6 +48,23 @@ type SideQuestionAction = {
   vision?: "camera" | "screen";
 };
 
+type RecordedAssessment = {
+  topic: string;
+  coverage: "strong" | "partial" | "weak" | "declined" | string;
+  follow_up_needed: boolean;
+  note: string;
+};
+
+// Narrow discriminated union for the Realtime function-call item shape we
+// actually read off response.output_item.done — everything else on the
+// item is ignored, per the "unknown stays unknown" rule (ground rule 8).
+type RealtimeFunctionCallItem = {
+  type: "function_call";
+  call_id: string;
+  name: string;
+  arguments?: string;
+};
+
 const BACKEND_URL = process.env.NEXT_PUBLIC_BACKEND_URL ?? "http://localhost:8000";
 const REQUEST_TIMEOUT_MS = 28000;
 const REALTIME_TIMEOUT_MS = 14000;
@@ -225,6 +242,12 @@ export default function InterviewRoom() {
   const candidateAudioLevel = useRef(0);
   const peerConnection = useRef<RTCPeerConnection | null>(null);
   const dataChannel = useRef<RTCDataChannel | null>(null);
+  // Phase 2: live assessments recorded by the model's record_answer_assessment
+  // tool calls, and hit/miss counters for the deterministic side-question
+  // router fast path.
+  const assessments = useRef<RecordedAssessment[]>([]);
+  const routerHits = useRef(0);
+  const routerMisses = useRef(0);
   const fullTranscriptRef = useRef<TranscriptLine[]>([
     {
       speaker: "System",
@@ -687,6 +710,7 @@ export default function InterviewRoom() {
         role,
         transcript: fullTranscriptRef.current,
         integrity_warnings: integrityWarnings,
+        assessments: assessments.current,
       });
       setReport(generated);
       if (sessionId) {
@@ -866,6 +890,13 @@ export default function InterviewRoom() {
     setError("");
     setIsThinking(true);
     closeRealtimeSession();
+    // Fresh attempt: clear any assessments/router counters from a previous
+    // connection attempt on this page load (closeRealtimeSession() itself
+    // must not clear these — it also runs at teardown in finishInterview(),
+    // right before the report request needs assessments.current intact).
+    assessments.current = [];
+    routerHits.current = 0;
+    routerMisses.current = 0;
 
     try {
       const micStream = processedMicStream.current ?? camera;
@@ -1182,6 +1213,146 @@ export default function InterviewRoom() {
     return null;
   };
 
+  // Sends a canned router answer as spoken audio without a full contextual
+  // model round trip. Two data-channel sends: (1) record the exact text as
+  // an assistant conversation item so the model's own history stays accurate
+  // (it must not later act as if it never said this), and (2) an
+  // out-of-band response.create (conversation: "none") that speaks that
+  // exact text verbatim — confirmed against the Realtime docs' "Create
+  // responses outside the default conversation" section.
+  const injectRouterAnswer = (answer: string) => {
+    if (!dataChannel.current || dataChannel.current.readyState !== "open") return;
+    dataChannel.current.send(
+      JSON.stringify({
+        type: "conversation.item.create",
+        item: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "text", text: answer }],
+        },
+      })
+    );
+    dataChannel.current.send(
+      JSON.stringify({
+        type: "response.create",
+        response: {
+          conversation: "none",
+          output_modalities: ["audio"],
+          instructions: `Say exactly, word for word, and nothing else: "${answer}"`,
+        },
+      })
+    );
+  };
+
+  // Hybrid fast path: the deterministic router answers a known side question
+  // (audibility checks, "please repeat that", process questions) without
+  // waiting on the model to think about what to say. Returns true if it
+  // handled the turn. Vision intents are NOT handled here anymore — as of
+  // Phase 2 the model has its own describe_visual_source tool, so a vision
+  // ask now falls through and lets the model decide whether/how to call it.
+  const respondToSideQuestion = (candidateText: string, sideAction: SideQuestionAction) => {
+    if (
+      !sideAction.answer ||
+      !candidateInputOpen.current ||
+      (realtimeResponseInProgress.current && !isSpeakingAiRef.current) ||
+      (responseRequestedForCurrentTurn.current && !isSpeakingAiRef.current)
+    ) {
+      return false;
+    }
+
+    const normalized = candidateText.toLowerCase().replace(/[^\w\s]/g, " ").replace(/\s+/g, " ").trim();
+    const now = performance.now();
+    if (normalized === lastHandledSideQuestion.current && now - lastHandledSideQuestionAt.current < 1800) {
+      return false;
+    }
+
+    lastHandledSideQuestion.current = normalized;
+    lastHandledSideQuestionAt.current = now;
+    responseRequestedForCurrentTurn.current = true;
+    pendingCandidateTranscript.current = "";
+    candidateTranscriptParts.current = [];
+    if (candidateResponseTimer.current) {
+      window.clearTimeout(candidateResponseTimer.current);
+      candidateResponseTimer.current = 0;
+    }
+
+    addTranscript("Candidate", candidateText);
+    lastAcceptedCandidateText.current = candidateText;
+    lastAcceptedCandidateAt.current = now;
+
+    routerHits.current += 1;
+    injectRouterAnswer(sideAction.answer);
+    return true;
+  };
+
+  // Sends the model's function_call_output back for a given call_id, then
+  // asks the model to continue — per the Realtime docs, the model does not
+  // resume on its own after a tool result lands.
+  const sendToolOutput = (callId: string, output: object) => {
+    if (!dataChannel.current || dataChannel.current.readyState !== "open") return;
+    dataChannel.current.send(
+      JSON.stringify({
+        type: "conversation.item.create",
+        item: {
+          type: "function_call_output",
+          call_id: callId,
+          output: JSON.stringify(output),
+        },
+      })
+    );
+    dataChannel.current.send(JSON.stringify({ type: "response.create" }));
+  };
+
+  const executeTool = async (name: string, args: Record<string, unknown>, callId: string) => {
+    try {
+      switch (name) {
+        case "describe_visual_source": {
+          const source = args.source === "screen" ? "screen" : "camera";
+          // Guardrail lives in code, not the prompt: the model can ask for a
+          // feed it was never given consent for, so refuse before capturing.
+          if (source === "screen") {
+            const hasLiveScreen = screenStream.current
+              ?.getVideoTracks()
+              .some((track) => track.readyState === "live");
+            if (!hasLiveScreen) {
+              sendToolOutput(callId, { error: "screen_not_shared" });
+              return;
+            }
+          }
+          const description = await describeVisualSource(source);
+          sendToolOutput(callId, { description });
+          return;
+        }
+        case "record_answer_assessment": {
+          const topic = typeof args.topic === "string" ? args.topic : "";
+          const coverage = typeof args.coverage === "string" ? args.coverage : "weak";
+          const followUpNeeded = Boolean(args.follow_up_needed);
+          const note = typeof args.note === "string" ? args.note : "";
+          const next = [...assessments.current, { topic, coverage, follow_up_needed: followUpNeeded, note }];
+          assessments.current = next;
+          setTurnNumber((current) => Math.min(current + 1, maxQuestions));
+          sendToolOutput(callId, {
+            recorded: true,
+            topics_completed: next.length,
+            topics_remaining: Math.max(0, maxQuestions - next.length),
+          });
+          return;
+        }
+        case "end_interview": {
+          sendToolOutput(callId, { acknowledged: true });
+          // Delay so the closing line the model is about to speak actually
+          // finishes playing before we tear the session down.
+          window.setTimeout(() => finishInterview("Interview completed."), 3000);
+          return;
+        }
+        default:
+          sendToolOutput(callId, { error: "unknown_tool" });
+      }
+    } catch (err) {
+      sendToolOutput(callId, { error: err instanceof Error ? err.message : "tool_execution_failed" });
+    }
+  };
+
   const normalizeTranscript = (text: string) => text.replace(/\s+/g, " ").trim();
 
   const normalizedWords = (text: string) =>
@@ -1279,23 +1450,28 @@ export default function InterviewRoom() {
         if (performance.now() < ignoreTranscriptUntil.current) {
           return;
         }
-        // NOTE: the deterministic side-question router (getSideQuestionAction)
-        // is not consulted here yet — it answered by speaking through the now
-        // -archived browser TTS path. Phase 2 reconnects it as a fast path
-        // that injects a canned answer via conversation.item.create. Until
-        // then every candidate turn, side question or not, goes to the model.
-        if (!isLikelyAiEcho(candidateText)) {
-          if (
-            candidateText &&
-            candidateInputOpen.current &&
-            !realtimeResponseInProgress.current &&
-            isMeaningfulCandidateTranscript(candidateText)
-          ) {
-            candidateTranscriptParts.current.push(candidateText);
-            const combinedCandidateText = normalizeTranscript(candidateTranscriptParts.current.join(" "));
-            addTranscript("Candidate", candidateText);
-            scheduleRealtimeResponseAfterCandidateSettles(combinedCandidateText);
+        const sideAction = getSideQuestionAction(candidateText);
+        if (!sideAction && isLikelyAiEcho(candidateText)) {
+          return;
+        }
+        if (
+          candidateText &&
+          candidateInputOpen.current &&
+          !realtimeResponseInProgress.current &&
+          isMeaningfulCandidateTranscript(candidateText)
+        ) {
+          // Hybrid fast path: a known canned answer skips the model round
+          // trip entirely. A vision intent or no match falls through and
+          // lets the model decide (it now has its own describe_visual_source
+          // tool for vision asks).
+          if (sideAction?.answer && respondToSideQuestion(candidateText, sideAction)) {
+            return;
           }
+          routerMisses.current += 1;
+          candidateTranscriptParts.current.push(candidateText);
+          const combinedCandidateText = normalizeTranscript(candidateTranscriptParts.current.join(" "));
+          addTranscript("Candidate", candidateText);
+          scheduleRealtimeResponseAfterCandidateSettles(combinedCandidateText);
         }
       }
 
@@ -1329,6 +1505,25 @@ export default function InterviewRoom() {
       if (event.type === "response.done") {
         ignoreTranscriptUntil.current = performance.now() + 180;
         window.setTimeout(openCandidateInput, 120);
+      }
+
+      // Function calling: response.output_item.done gives name, call_id, and
+      // the fully-accumulated arguments together in one event once a
+      // function_call output item finishes — confirmed against the Realtime
+      // docs rather than reconstructing from the separate
+      // response.function_call_arguments.delta/done stream.
+      if (event.type === "response.output_item.done") {
+        const item = event.item as RealtimeFunctionCallItem | undefined;
+        if (item?.type === "function_call" && item.call_id && item.name) {
+          let parsedArgs: Record<string, unknown> = {};
+          try {
+            parsedArgs = item.arguments ? JSON.parse(item.arguments) : {};
+          } catch {
+            sendToolOutput(item.call_id, { error: "bad_arguments" });
+            return;
+          }
+          void executeTool(item.name, parsedArgs, item.call_id);
+        }
       }
 
       if (event.type === "error") {
