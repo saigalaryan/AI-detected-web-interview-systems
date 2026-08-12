@@ -230,7 +230,9 @@ export default function InterviewRoom() {
   // const currentSpeech = useRef<SpeechSynthesisUtterance | null>(null);
   // const browserRecognition = useRef<SpeechRecognition | null>(null);
   // const browserRecognitionActive = useRef(false);
-  const lastSpokenAiText = useRef("");
+  // const lastSpokenAiText = useRef(""); -- read only by the retired
+  //   isLikelyAiEcho() word-overlap heuristic (Phase 3); WebRTC's own echo
+  //   cancellation supersedes it now that real audio is doing the listening.
   const ignoreTranscriptUntil = useRef(0);
   const lastAcceptedCandidateText = useRef("");
   const lastAcceptedCandidateAt = useRef(0);
@@ -248,6 +250,13 @@ export default function InterviewRoom() {
   const assessments = useRef<RecordedAssessment[]>([]);
   const routerHits = useRef(0);
   const routerMisses = useRef(0);
+  // Phase 3: barge-in. Tracks the conversation item id of the assistant
+  // response currently producing audio, and the timestamp of its first
+  // audio delta (used to estimate how much of it actually played when the
+  // candidate interrupts).
+  const activeAssistantItemId = useRef<string | null>(null);
+  const activeAssistantAudioStartedAt = useRef(0);
+  const bargeInTimer = useRef(0);
   const fullTranscriptRef = useRef<TranscriptLine[]>([
     {
       speaker: "System",
@@ -594,8 +603,13 @@ export default function InterviewRoom() {
     responseRequestedForCurrentTurn.current = false;
     pendingCandidateTranscript.current = "";
     candidateTranscriptParts.current = [];
-    lastSpokenAiText.current = "";
     ignoreTranscriptUntil.current = 0;
+    activeAssistantItemId.current = null;
+    activeAssistantAudioStartedAt.current = 0;
+    if (bargeInTimer.current) {
+      window.clearTimeout(bargeInTimer.current);
+      bargeInTimer.current = 0;
+    }
     lastAcceptedCandidateText.current = "";
     lastAcceptedCandidateAt.current = 0;
     lastHandledSideQuestion.current = "";
@@ -1355,23 +1369,11 @@ export default function InterviewRoom() {
 
   const normalizeTranscript = (text: string) => text.replace(/\s+/g, " ").trim();
 
-  const normalizedWords = (text: string) =>
-    text
-      .toLowerCase()
-      .replace(/[^\w\s]/g, " ")
-      .replace(/\s+/g, " ")
-      .trim()
-      .split(" ")
-      .filter(Boolean);
-
-  const isLikelyAiEcho = (text: string) => {
-    const heardWords = normalizedWords(text);
-    const spokenWords = normalizedWords(lastSpokenAiText.current);
-    if (heardWords.length < 3 || spokenWords.length < 3) return false;
-    const spokenSet = new Set(spokenWords);
-    const overlap = heardWords.filter((word) => spokenSet.has(word)).length / heardWords.length;
-    return overlap >= 0.72;
-  };
+  // normalizedWords/isLikelyAiEcho moved to the LEGACY archive at the bottom
+  // of this file as of Phase 3 — WebRTC's own echo cancellation (enabled via
+  // echoCancellation: true on the mic getUserMedia constraints) supersedes
+  // the word-overlap heuristic now that real audio, not browser speech
+  // recognition, is doing the listening.
 
   // getNextDiscoveryQuestion, getCurrentDiscoveryQuestion, respondToSideQuestion,
   // and handleCandidateTranscript moved to the LEGACY archive at the bottom of
@@ -1441,6 +1443,74 @@ export default function InterviewRoom() {
     candidateResponseTimer.current = window.setTimeout(checkSettled, 150);
   };
 
+  // Duration + energy gate for barge-in: a cough or a brief acknowledging
+  // "mm-hmm" should not cut the agent off mid-sentence. Only commit once the
+  // candidate has kept talking, above a real speech energy level, for this
+  // long after input_audio_buffer.speech_started fires.
+  const BARGE_IN_MIN_SPEECH_MS = 300;
+  const BARGE_IN_MIN_ENERGY = 8;
+
+  const cancelPendingBargeIn = () => {
+    if (bargeInTimer.current) {
+      window.clearTimeout(bargeInTimer.current);
+      bargeInTimer.current = 0;
+    }
+  };
+
+  const performBargeIn = () => {
+    const itemId = activeAssistantItemId.current;
+    if (!itemId || !dataChannel.current || dataChannel.current.readyState !== "open") return;
+
+    const elapsedMs = Math.max(0, Math.round(performance.now() - activeAssistantAudioStartedAt.current));
+
+    // Both halves below are required. conversation.item.truncate tells the
+    // server how much of this item's audio the candidate actually heard,
+    // which keeps the model's own context honest — without it, the model's
+    // history still contains the full sentence it intended to say, and it
+    // will later reference or assume the candidate heard words that were
+    // never played. Flushing local playback (pause/reset/resume) fixes what
+    // the candidate hears right now but does nothing for what the model
+    // remembers saying; skipping either half leaves a real bug.
+    dataChannel.current.send(
+      JSON.stringify({
+        type: "conversation.item.truncate",
+        item_id: itemId,
+        content_index: 0,
+        audio_end_ms: elapsedMs,
+      })
+    );
+
+    const agentAudio = audioRef.current;
+    if (agentAudio) {
+      agentAudio.pause();
+      try {
+        agentAudio.currentTime = 0;
+      } catch {
+        // Not seekable on a live MediaStream source in every browser; the
+        // pause()/play() cycle is what actually stops and resumes output.
+      }
+      agentAudio.play().catch(() => undefined);
+    }
+
+    activeAssistantItemId.current = null;
+    activeAssistantAudioStartedAt.current = 0;
+    openCandidateInput();
+  };
+
+  const scheduleBargeInCheck = () => {
+    cancelPendingBargeIn();
+    bargeInTimer.current = window.setTimeout(() => {
+      bargeInTimer.current = 0;
+      if (
+        isSpeakingAiRef.current &&
+        activeAssistantItemId.current &&
+        candidateAudioLevel.current > BARGE_IN_MIN_ENERGY
+      ) {
+        performBargeIn();
+      }
+    }, BARGE_IN_MIN_SPEECH_MS);
+  };
+
   const handleRealtimeEvent = (raw: string) => {
     try {
       const event = JSON.parse(raw);
@@ -1451,9 +1521,6 @@ export default function InterviewRoom() {
           return;
         }
         const sideAction = getSideQuestionAction(candidateText);
-        if (!sideAction && isLikelyAiEcho(candidateText)) {
-          return;
-        }
         if (
           candidateText &&
           candidateInputOpen.current &&
@@ -1488,11 +1555,21 @@ export default function InterviewRoom() {
           const now = performance.now();
           candidateSpeechStartedAt.current = now;
           lastCandidateSpeechAt.current = now;
+        } else if (isSpeakingAiRef.current && activeAssistantItemId.current) {
+          // Candidate started talking while the agent is mid-response —
+          // potential barge-in, gated by scheduleBargeInCheck().
+          scheduleBargeInCheck();
         }
         setError("");
       }
 
-      if (event.type === "input_audio_buffer.speech_stopped") setError("");
+      if (event.type === "input_audio_buffer.speech_stopped") {
+        // Speech ended before the barge-in gate elapsed — a cough or a
+        // brief acknowledgement, not a real interruption. Don't cut the
+        // agent off.
+        cancelPendingBargeIn();
+        setError("");
+      }
 
       // Agent speech-state tracking for the Realtime WebRTC path. The actual
       // audio plays over the media track (see ontrack in startRealtimeInterview);
@@ -1500,11 +1577,18 @@ export default function InterviewRoom() {
       // finishes talking so the UI and turn-taking state stay in sync.
       if (event.type === "response.output_audio.delta") {
         setAiSpeaking(true);
+        if (typeof event.item_id === "string" && activeAssistantItemId.current !== event.item_id) {
+          activeAssistantItemId.current = event.item_id;
+          activeAssistantAudioStartedAt.current = performance.now();
+        }
       }
 
       if (event.type === "response.done") {
         ignoreTranscriptUntil.current = performance.now() + 180;
         window.setTimeout(openCandidateInput, 120);
+        activeAssistantItemId.current = null;
+        activeAssistantAudioStartedAt.current = 0;
+        cancelPendingBargeIn();
       }
 
       // Function calling: response.output_item.done gives name, call_id, and
@@ -1805,12 +1889,13 @@ function StatusItem({
 // Restoring this path requires re-adding these refs near the top of
 // InterviewRoom() (they were commented out in place, not deleted, because
 // React hooks must stay inside the component body — see around
-// `const lastSpokenAiText = useRef("");`):
+// `const ignoreTranscriptUntil = useRef(0);`):
 //
 //   const discoveryQuestionIndex = useRef(0);
 //   const currentSpeech = useRef<SpeechSynthesisUtterance | null>(null);
 //   const browserRecognition = useRef<SpeechRecognition | null>(null);
 //   const browserRecognitionActive = useRef(false);
+//   const lastSpokenAiText = useRef(""); // also needed by isLikelyAiEcho below (Phase 3 legacy)
 //
 // ---- module-scope question banks ----
 //
@@ -2071,5 +2156,38 @@ function StatusItem({
 //   demoIndex.current = Math.min(demoIndex.current + 1, demoQuestions.length - 1);
 //   const question = demoQuestions[demoIndex.current];
 //   addTranscript("AI", question);
+// };
+//
+// ---- Phase 3 addition: AI-echo heuristic, superseded by WebRTC AEC ----
+//
+// Why this existed: in the browser-speech path, the same browser
+// SpeechRecognition instance that listened for the candidate also picked up
+// the AI's own voice coming out of the speakers (there was no acoustic echo
+// cancellation between the TTS output and the mic input — both were just
+// browser APIs with no awareness of each other). isLikelyAiEcho() compared
+// each freshly heard transcript against the text the AI had just spoken
+// (lastSpokenAiText) and discarded it as a probable echo if word overlap
+// was 72% or higher. WebRTC's own echo cancellation (echoCancellation: true
+// on the mic getUserMedia constraints, applied before any of our own audio
+// processing) handles this acoustically now that real audio — not browser
+// speech recognition listening to speaker output — is doing the listening,
+// so the heuristic has nothing left to catch.
+//
+// const normalizedWords = (text: string) =>
+//   text
+//     .toLowerCase()
+//     .replace(/[^\w\s]/g, " ")
+//     .replace(/\s+/g, " ")
+//     .trim()
+//     .split(" ")
+//     .filter(Boolean);
+//
+// const isLikelyAiEcho = (text: string) => {
+//   const heardWords = normalizedWords(text);
+//   const spokenWords = normalizedWords(lastSpokenAiText.current);
+//   if (heardWords.length < 3 || spokenWords.length < 3) return false;
+//   const spokenSet = new Set(spokenWords);
+//   const overlap = heardWords.filter((word) => spokenSet.has(word)).length / heardWords.length;
+//   return overlap >= 0.72;
 // };
 // ─────────────────────────────────────────────────────────────
